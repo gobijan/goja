@@ -211,6 +211,9 @@ type Runtime struct {
 	promiseRejectionTracker PromiseRejectionTracker
 	asyncContextTracker     AsyncContextTracker
 
+	moduleResolver  ModuleResolver
+	moduleInstances map[*ModuleProgram]*moduleInstance
+
 	// Stack for tracking objects currently being converted to string
 	// to detect and handle circular references
 	toStringStack []*Object

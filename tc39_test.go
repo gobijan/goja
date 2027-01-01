@@ -39,7 +39,8 @@ var (
 		"test/built-ins/Date/prototype/toISOString/15.9.5.43-0-10.js": true,
 
 		// async generator
-		"test/language/expressions/optional-chaining/member-expression.js":                                                                            true,
+		"test/language/module-code/export-default-asyncgenerator-declaration-binding.js": true,
+		"test/language/expressions/optional-chaining/member-expression.js":              true,
 		"test/language/expressions/class/elements/same-line-async-method-rs-static-async-generator-method-privatename-identifier-alt.js":              true,
 		"test/language/expressions/class/elements/same-line-async-method-rs-static-async-generator-method-privatename-identifier.js":                  true,
 		"test/language/destructuring/binding/syntax/destructuring-object-parameters-function-arguments-length.js":                                     true,
@@ -78,14 +79,6 @@ var (
 		// quantifier integer limit in regexp
 		"test/built-ins/RegExp/quantifier-integer-limit.js": true,
 
-		// restricted Unicode regexp syntax
-		"test/built-ins/RegExp/unicode_restricted_octal_escape.js":                   true, // fixed in regexp2 master
-		"test/built-ins/RegExp/unicode_restricted_incomplete_quantifier.js":          true,
-		"test/built-ins/RegExp/unicode_restricted_identity_escape_alpha.js":          true,
-		"test/built-ins/RegExp/unicode_restricted_identity_escape.js":                true,
-		"test/built-ins/RegExp/unicode_restricted_brackets.js":                       true,
-		"test/annexB/built-ins/RegExp/prototype/compile/pattern-string-invalid-u.js": true,
-
 		// Because regexp2 compiler works in UTF-8 it is not possible to pass strings containing lone surrogates.
 		// This is mitigated by escaping them as \uXXXX, however because of this the RegExp source becomes
 		// `\uXXXX` instead of `<the actual UTF-16 code unit of XXXX>`.
@@ -111,8 +104,6 @@ var (
 		"test/built-ins/RegExp/CharacterClassEscapes/character-class-digit-class-escape-negative-cases.js":          true,
 		"test/built-ins/RegExp/CharacterClassEscapes/character-class-non-whitespace-class-escape-positive-cases.js": true,
 
-		"test/language/literals/regexp/named-groups/invalid-identity-escape-in-capture-u.js": true,
-
 		// JSON (reviver)
 		"test/built-ins/JSON/rawJSON/bigint-raw-json-can-be-stringified.js":         true,
 		"test/built-ins/JSON/parse/reviver-forward-modifies-object.js":              true,
@@ -120,16 +111,11 @@ var (
 		"test/built-ins/JSON/parse/reviver-context-source-object-literal.js":        true,
 		"test/built-ins/JSON/parse/reviver-context-source-array-literal.js":         true,
 		"test/built-ins/JSON/parse/reviver-call-args-after-forward-modification.js": true,
-
-		// Language tests (module)
-		"test/language/module-code/ambiguous-export-bindings/namespace-unambiguous-if-export-star-as-from-and-import-star-as-and-export.js": true,
-		"test/language/module-code/ambiguous-export-bindings/namespace-unambiguous-if-import-star-as-and-export.js":                         true,
-		"test/language/module-code/top-level-await/pending-async-dep-from-cycle.js":                                                         true,
-		"test/language/module-code/top-level-await/module-graphs-does-not-hang.js":                                                          true,
 	}
 
 	featuresBlackList = []string{
 		"async-iteration",
+		"top-level-await",
 		"resizable-arraybuffer",
 		"regexp-duplicate-named-groups",
 		"regexp-unicode-property-escapes",
@@ -245,14 +231,6 @@ func init() {
 		"test/language/statements/for-await-of/async-func-dstr-var-async-",
 		"test/language/statements/for-await-of/let-block-with-newline.js",
 		"test/language/statements/for-await-of/let-identifier-with-newline.js",
-
-		// restricted unicode regexp syntax
-		"test/language/literals/regexp/u-",
-
-		// modules
-		"test/language/export/",
-		"test/language/import/",
-		"test/language/module-code/",
 	)
 
 }
@@ -418,7 +396,19 @@ func (ctx *tc39TestCtx) runTC39Test(name, src string, meta *tc39Meta, t testing.
 		vm.Set("print", t.Log)
 	}
 
-	err, early := ctx.runTC39Script(name, src, meta.Includes, vm)
+	var err error
+	var phase string
+	if meta.hasFlag("module") {
+		err, phase = ctx.runTC39Module(name, src, meta.Includes, vm)
+	} else {
+		var early bool
+		err, early = ctx.runTC39Script(name, src, meta.Includes, vm)
+		if early {
+			phase = "parse"
+		} else {
+			phase = "runtime"
+		}
+	}
 
 	if err != nil {
 		if meta.Negative.Type == "" {
@@ -429,8 +419,20 @@ func (ctx *tc39TestCtx) runTC39Test(name, src string, meta *tc39Meta, t testing.
 			}
 			t.Fatalf("%s: %v", name, err)
 		} else {
-			if (meta.Negative.Phase == "early" || meta.Negative.Phase == "parse") && !early || meta.Negative.Phase == "runtime" && early {
-				t.Fatalf("%s: error %v happened at the wrong phase (expected %s)", name, err, meta.Negative.Phase)
+			expectedPhase := meta.Negative.Phase
+			phaseOk := false
+			switch expectedPhase {
+			case "parse", "early":
+				phaseOk = phase == "parse"
+			case "resolution":
+				phaseOk = phase == "resolution" || phase == "parse"
+			case "runtime":
+				phaseOk = phase == "runtime"
+			default:
+				phaseOk = true
+			}
+			if !phaseOk {
+				t.Fatalf("%s: error %v happened at the wrong phase %s (expected %s)", name, err, phase, meta.Negative.Phase)
 			}
 			var errType string
 
@@ -508,9 +510,6 @@ func (ctx *tc39TestCtx) runTC39File(name string, t testing.TB) {
 		t.Errorf("Could not parse %s: %v", name, err)
 		return
 	}
-	if meta.hasFlag("module") {
-		t.Skip("module")
-	}
 	if meta.Es5id == "" {
 		for _, feature := range meta.Features {
 			if isFeatureBlackListException(feature, name) {
@@ -522,6 +521,12 @@ func (ctx *tc39TestCtx) runTC39File(name string, t testing.TB) {
 				}
 			}
 		}
+	}
+
+	if meta.hasFlag("module") {
+		t.Logf("Running module test: %s", name)
+		ctx.runTC39Test(name, src, meta, t)
+		return
 	}
 
 	var startTime time.Time
@@ -632,6 +637,63 @@ func (ctx *tc39TestCtx) runTC39Script(name, src string, includes []string, vm *R
 	early = false
 	_, err = vm.RunProgram(p)
 
+	return
+}
+
+func (ctx *tc39TestCtx) runTC39Module(name, src string, includes []string, vm *Runtime) (err error, phase string) {
+	phase = "parse"
+	err = ctx.runFile(ctx.base, path.Join("harness", "assert.js"), vm)
+	if err != nil {
+		return
+	}
+
+	err = ctx.runFile(ctx.base, path.Join("harness", "sta.js"), vm)
+	if err != nil {
+		return
+	}
+
+	for _, include := range includes {
+		err = ctx.runFile(ctx.base, path.Join("harness", include), vm)
+		if err != nil {
+			return
+		}
+	}
+
+	modCache := make(map[string]*ModuleProgram)
+	var mp *ModuleProgram
+	mp, err = CompileModule(name, src)
+	if err != nil {
+		return
+	}
+	modCache[path.Clean(name)] = mp
+
+	vm.SetModuleResolver(func(referencingModule, specifier string) (*ModuleProgram, error) {
+		dir := path.Dir(referencingModule)
+		resolved := path.Clean(path.Join(dir, specifier))
+		if cached, ok := modCache[resolved]; ok {
+			return cached, nil
+		}
+		fullPath := path.Join(ctx.base, resolved)
+		b, readErr := os.ReadFile(fullPath)
+		if readErr != nil {
+			return nil, &Exception{val: vm.newSyntaxError(fmt.Sprintf("Cannot find module '%s': %v", specifier, readErr))}
+		}
+		dep, compErr := CompileModule(resolved, string(b))
+		if compErr != nil {
+			return nil, vm.wrapCompilerError(compErr)
+		}
+		modCache[resolved] = dep
+		return dep, nil
+	})
+
+	phase = "resolution"
+	inst := vm.getModuleInstance(mp)
+	if err = vm.linkModule(inst); err != nil {
+		return
+	}
+
+	phase = "runtime"
+	err = vm.evaluateModule(inst)
 	return
 }
 
