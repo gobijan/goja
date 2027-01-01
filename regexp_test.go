@@ -1161,6 +1161,9 @@ func TestRegexpUnicodeValidation(t *testing.T) {
 	assert.sameValue(/(?i:a)/u.test("A"), true);
 	assert.sameValue(/(?<a>x)|(?<a>y)/u.exec("y").groups.a, "y");
 	assert.throws(SyntaxError, () => new RegExp("(?i", "u"));
+	assert.throws(SyntaxError, () => new RegExp("(?ii:a)", "u"));
+	assert.throws(SyntaxError, () => new RegExp("(?i-i:a)", "u"));
+	assert.throws(SyntaxError, () => new RegExp("(?-:a)", "u"));
 	`, _undefined, t)
 }
 

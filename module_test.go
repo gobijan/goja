@@ -210,7 +210,7 @@ func TestES6ModuleForbidsHTMLComments(t *testing.T) {
 	}
 }
 
-// Regression test for K2: resolver error during getModuleNamespace must return an error, not panic.
+// Resolver errors during namespace creation must return an error rather than panic.
 func TestES6ModuleNamespaceResolverErrorNoPanic(t *testing.T) {
 	vm := New()
 	vm.SetModuleResolver(makeInMemoryResolver(t, map[string]string{
@@ -230,7 +230,7 @@ func TestES6ModuleNamespaceResolverErrorNoPanic(t *testing.T) {
 	}
 }
 
-// Regression test for K3: non-caching resolver must not cause nil env or infinite recursion.
+// A resolver that recompiles acyclic dependencies on each call must not cause nil env access.
 func TestES6ModuleNonCachingResolver(t *testing.T) {
 	sources := map[string]string{
 		"./dep.js": `export const v = 7;`,
@@ -257,7 +257,56 @@ func TestES6ModuleNonCachingResolver(t *testing.T) {
 	}
 }
 
-// Regression test for K4: panic inside host resolver must not leave module wedged in linking state.
+// A non-caching resolver on a cyclic module graph must fail with a linking depth error instead of exhausting the stack.
+func TestES6ModuleNonCachingCyclicResolverDepthLimit(t *testing.T) {
+	sources := map[string]string{
+		"./a.js": `import "./b.js"; export const a = 1;`,
+		"./b.js": `import "./a.js"; export const b = 2;`,
+	}
+	vm := New()
+	vm.SetModuleResolver(func(ref, spec string) (*ModuleProgram, error) {
+		src, ok := sources[spec]
+		if !ok {
+			return nil, fmt.Errorf("not found: %s", spec)
+		}
+		return CompileModule(spec, src)
+	})
+
+	_, err := vm.RunModuleString("entry.js", `import "./a.js";`)
+	if err == nil || !strings.Contains(err.Error(), "Maximum module linking depth") {
+		t.Fatalf("expected linking depth RangeError, got: %v", err)
+	}
+}
+
+// An interrupt triggered inside a module's Promise microtask must be returned as *InterruptedError, not panic.
+func TestES6ModuleInterruptInMicrotask(t *testing.T) {
+	vm := New()
+	vm.Set("triggerInterrupt", func(call FunctionCall) Value {
+		vm.Interrupt("microtask timeout")
+		return Undefined()
+	})
+
+	_, err := vm.RunModuleString("main.js", `
+		Promise.resolve().then(() => {
+			triggerInterrupt();
+			for (;;) {}
+		});
+	`)
+	if err == nil {
+		t.Fatal("expected InterruptedError")
+	}
+	if _, ok := err.(*InterruptedError); !ok {
+		t.Fatalf("expected *InterruptedError, got %T: %v", err, err)
+	}
+	// Verify interrupt state was cleaned up by leaveAbrupt()
+	vm.ClearInterrupt()
+	v, err := vm.RunString("1 + 1")
+	if err != nil || v.ToInteger() != 2 {
+		t.Fatalf("runtime unusable after microtask interrupt: v=%v err=%v", v, err)
+	}
+}
+
+// A panic inside the host resolver must not leave the module wedged in linking state.
 func TestES6ModuleResolverPanicRecovery(t *testing.T) {
 	vm := New()
 	shouldPanic := true
@@ -296,7 +345,7 @@ func TestES6ModuleResolverPanicRecovery(t *testing.T) {
 	}
 }
 
-// Regression test for W1: promise microtasks from dependencies must not run before importing module body.
+// Promise microtasks queued by dependencies must run after the importing module's synchronous body.
 func TestES6ModuleMicrotaskOrdering(t *testing.T) {
 	vm := New()
 	vm.SetModuleResolver(makeInMemoryResolver(t, map[string]string{
@@ -323,7 +372,7 @@ func TestES6ModuleMicrotaskOrdering(t *testing.T) {
 	}
 }
 
-// Regression test for W2: setting a property on Object.create(ns) must throw TypeError in strict mode.
+// Setting a property on Object.create(ns) must throw TypeError in strict mode.
 func TestES6ModuleNamespacePrototypeSetThrows(t *testing.T) {
 	vm := New()
 	vm.SetModuleResolver(makeInMemoryResolver(t, map[string]string{
@@ -340,7 +389,7 @@ func TestES6ModuleNamespacePrototypeSetThrows(t *testing.T) {
 	}
 }
 
-// Regression test for W3: 'await' is a reserved identifier anywhere inside a module (even inside regular functions).
+// 'await' is a reserved identifier anywhere inside a module (including inside nested regular functions).
 func TestES6ModuleForbidsAwaitIdentifierInNestedFunctions(t *testing.T) {
 	cases := []string{
 		`function f() { var await; }`,
@@ -366,7 +415,7 @@ func TestES6ModuleForbidsAwaitIdentifierInNestedFunctions(t *testing.T) {
 	}
 }
 
-// Regression test for W4: diamond export-* graph must resolve in linear time without exponential blowup.
+// Diamond export-* graphs must resolve in linear time without exponential blowup.
 func TestES6ModuleDiamondExportStarLinearTime(t *testing.T) {
 	const depth = 25
 	sources := make(map[string]string)
@@ -395,7 +444,7 @@ func TestES6ModuleDiamondExportStarLinearTime(t *testing.T) {
 	}
 }
 
-// Regression test for W5: InterruptedError must not permanently poison a module's evalError.
+// Uncatchable InterruptedError must not permanently poison a module's evalError.
 func TestES6ModuleInterruptDoesNotPoisonModule(t *testing.T) {
 	vm := New()
 	shouldInterrupt := true
@@ -430,7 +479,7 @@ func TestES6ModuleInterruptDoesNotPoisonModule(t *testing.T) {
 	}
 }
 
-// Regression test for W6: RunModuleString must not accumulate leaked moduleInstances.
+// Repeated RunModuleString calls must not retain ephemeral entry modules in Runtime.
 func TestES6ModuleRunModuleStringNoLeak(t *testing.T) {
 	vm := New()
 	for i := 0; i < 20; i++ {
@@ -443,7 +492,7 @@ func TestES6ModuleRunModuleStringNoLeak(t *testing.T) {
 	}
 }
 
-// Regression test for W7: Module Namespace Export() must return exported key-value map.
+// Module Namespace Export() must return the exported key-value map.
 func TestES6ModuleNamespaceExport(t *testing.T) {
 	vm := New()
 	ns, err := vm.RunModuleString("m.js", `
@@ -463,7 +512,7 @@ func TestES6ModuleNamespaceExport(t *testing.T) {
 	}
 }
 
-// Regression test for W8: syntax errors in dependencies are wrapped consistently as *Exception.
+// Syntax errors in imported dependencies must be wrapped consistently as *Exception.
 func TestES6ModuleDependencySyntaxErrorWrapped(t *testing.T) {
 	vm := New()
 	vm.SetModuleResolver(makeInMemoryResolver(t, map[string]string{
@@ -479,7 +528,7 @@ func TestES6ModuleDependencySyntaxErrorWrapped(t *testing.T) {
 	}
 }
 
-// Regression test for IsModule AST guard in CompileAST / CompileModuleAST.
+// CompileAST and CompileModuleAST must reject ASTs parsed with the mismatched goal.
 func TestES6ModuleASTGoalMismatch(t *testing.T) {
 	modAST, err := ParseModule("m.js", `export const x = 1;`)
 	if err != nil {

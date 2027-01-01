@@ -15,7 +15,7 @@ The minimum required Go version is 1.26.
 Features
 --------
 
- * Full ECMAScript 5.1 support and ECMAScript 6 (ES2015) support (excluding Tail Call Optimization), including ES6 Modules (`import`/`export`, live bindings, cyclic dependencies, Module Namespace exotic objects) and strict Unicode RegExp (`/u`) validation.
+ * Full ECMAScript 5.1 support and ECMAScript 6 (ES2015) support (excluding Tail Call Optimization), including ES6 Modules (`import`/`export`, live bindings, cyclic dependencies, Module Namespace exotic objects; post-ES6 dynamic `import()`, `import.meta`, and Top-Level `await` are not yet supported) and strict Unicode RegExp (`/u`) validation.
  * Passes nearly all [tc39 tests](https://github.com/tc39/test262) for ES5.1, ES6 (excluding Tail Call Optimization), and many ES2016+ features. See `.tc39_test262_checkout.sh` for the latest working commit id.
  * Capable of running Babel, Typescript compiler and modern ES6+ modules natively.
  * Sourcemaps.

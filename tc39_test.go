@@ -694,8 +694,12 @@ func (ctx *tc39TestCtx) runTC39Module(name, src string, includes []string, vm *R
 
 	phase = "runtime"
 	err = vm.evaluateModule(inst)
-	if _, isUncatchable := err.(uncatchableException); !isUncatchable {
-		vm.leave()
+	if !isUncatchableException(err) {
+		if leaveErr := vm.leaveSafe(); leaveErr != nil {
+			if err == nil || isUncatchableException(leaveErr) {
+				err = leaveErr
+			}
+		}
 	}
 	return
 }

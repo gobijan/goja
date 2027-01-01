@@ -20,10 +20,12 @@ func (_moduleHalt) exec(vm *vm) {
 
 // ModuleResolver resolves an import specifier relative to referencingModule
 // and returns the compiled ModuleProgram.
-// To preserve ECMAScript module identity across multiple importers of the same
-// module, implementations should return the same *ModuleProgram pointer for
-// identical resolved modules.
+// To preserve ECMAScript module identity and prevent unbounded recursion on
+// cyclic module graphs, implementations must return the same *ModuleProgram
+// pointer for identical resolved modules.
 type ModuleResolver func(referencingModule, specifier string) (*ModuleProgram, error)
+
+const maxModuleLinkDepth = 1024
 
 type importEntry struct {
 	moduleRequest string
@@ -635,21 +637,38 @@ func (r *Runtime) RunModuleString(name, src string) (*Object, error) {
 
 // RunModule links and evaluates a compiled ModuleProgram in this Runtime,
 // returning its Module Namespace exotic object.
-func (r *Runtime) RunModule(mp *ModuleProgram) (*Object, error) {
+func (r *Runtime) RunModule(mp *ModuleProgram) (ns *Object, err error) {
 	inst := r.getModuleInstance(mp)
-	if err := r.linkModule(inst); err != nil {
+	if err = r.linkModule(inst); err != nil {
 		return nil, err
 	}
-	err := r.evaluateModule(inst)
-	if len(r.vm.callStack) == 0 {
-		if _, isUncatchable := err.(uncatchableException); !isUncatchable {
-			r.leave()
+	err = r.evaluateModule(inst)
+	if len(r.vm.callStack) == 0 && !isUncatchableException(err) {
+		if leaveErr := r.leaveSafe(); leaveErr != nil {
+			if err == nil || isUncatchableException(leaveErr) {
+				err = leaveErr
+			}
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
 	return r.getModuleNamespace(inst)
+}
+
+func (r *Runtime) leaveSafe() (err error) {
+	defer func() {
+		if x := recover(); x != nil {
+			if ex := asUncatchableException(x); ex != nil {
+				err = ex
+				r.leaveAbrupt()
+			} else {
+				panic(x)
+			}
+		}
+	}()
+	r.leave()
+	return nil
 }
 
 // GetModuleNamespace returns the Module Namespace exotic object for a module,
@@ -739,6 +758,9 @@ func (r *Runtime) linkModule(m *moduleInstance) error {
 func (r *Runtime) innerModuleLinking(m *moduleInstance, stack *[]*moduleInstance, index int) (int, error) {
 	if m.status == moduleLinking || m.status == moduleLinked || m.status == moduleEvaluating || m.status == moduleEvaluated {
 		return index, nil
+	}
+	if len(*stack) >= maxModuleLinkDepth {
+		return index, &Exception{val: r.newErrorf(r.getRangeError(), "Maximum module linking depth (%d) exceeded (ensure ModuleResolver caches cyclic modules)", maxModuleLinkDepth)}
 	}
 	m.status = moduleLinking
 	m.dfsIndex = index
@@ -1014,6 +1036,9 @@ func (r *Runtime) evaluateModule(m *moduleInstance) (retErr error) {
 	if m.status == moduleEvaluated {
 		return m.evalError
 	}
+	if m.status == moduleEvaluating {
+		return fmt.Errorf("module '%s' is already evaluating", m.prg.name)
+	}
 	if m.status != moduleLinked {
 		return fmt.Errorf("module '%s' is not linked", m.prg.name)
 	}
@@ -1025,8 +1050,7 @@ func (r *Runtime) evaluateModule(m *moduleInstance) (retErr error) {
 			// If evaluation aborted due to an uncatchable host error (e.g. InterruptedError)
 			// or a Go panic, revert evaluating modules back to moduleLinked so they are not
 			// permanently poisoned in this runtime.
-			_, isUncatchable := retErr.(uncatchableException)
-			recordErr := retErr != nil && !isUncatchable
+			recordErr := retErr != nil && !isUncatchableException(retErr)
 			for _, mod := range stack {
 				if mod.status == moduleEvaluating {
 					if recordErr {

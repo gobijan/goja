@@ -236,6 +236,8 @@ func (p *unicodeRegexpValidator) parseGroup() (isAssertion bool, err error) {
 			isAssertion = true
 		case 'i', 'm', 's', '-':
 			// ES2025 RegExp modifiers: (?ims-ims:...)
+			// Duplicate flags, enabling+disabling the same flag, and empty (?-:...) are invalid.
+			var addFlags, removeFlags byte
 			seenDash := false
 			foundColon := false
 			for p.pos < len(p.s) {
@@ -253,14 +255,32 @@ func (p *unicodeRegexpValidator) parseGroup() (isAssertion bool, err error) {
 					p.pos++
 					continue
 				}
-				if ch == 'i' || ch == 'm' || ch == 's' {
-					p.pos++
-					continue
+				var bit byte
+				switch ch {
+				case 'i':
+					bit = 1
+				case 'm':
+					bit = 2
+				case 's':
+					bit = 4
+				default:
+					return false, fmt.Errorf("invalid group modifier")
 				}
-				return false, fmt.Errorf("invalid group modifier")
+				if !seenDash {
+					if addFlags&bit != 0 {
+						return false, fmt.Errorf("duplicate group modifier flag %q", ch)
+					}
+					addFlags |= bit
+				} else {
+					if removeFlags&bit != 0 || addFlags&bit != 0 {
+						return false, fmt.Errorf("duplicate or conflicting group modifier flag %q", ch)
+					}
+					removeFlags |= bit
+				}
+				p.pos++
 			}
-			if !foundColon {
-				return false, fmt.Errorf("unterminated group modifier")
+			if !foundColon || (addFlags == 0 && removeFlags == 0) {
+				return false, fmt.Errorf("invalid group modifier")
 			}
 		case '<':
 			p.pos++
