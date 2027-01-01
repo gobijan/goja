@@ -643,3 +643,153 @@ func TestES6ModuleTopLevelAwaitAndRunModuleAsync(t *testing.T) {
 		t.Fatalf("expected total=42, got %d", got)
 	}
 }
+
+func TestES6ModuleTLAInterruptBeforeFirstAwait(t *testing.T) {
+	vm := New()
+	vm.Set("haltNow", func(call FunctionCall) Value {
+		vm.Interrupt("tla-timeout")
+		return Undefined()
+	})
+	mp, err := CompileModule("tla.js", `
+		haltNow();
+		while (true) {}
+		await 0;
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = vm.RunModule(mp)
+	if _, ok := err.(*InterruptedError); !ok {
+		t.Fatalf("expected *InterruptedError, got %T: %v", err, err)
+	}
+}
+
+func TestES6ModuleDynamicImportCannotSwallowInterrupt(t *testing.T) {
+	vm := New()
+	vm.Set("haltNow", func(call FunctionCall) Value {
+		vm.Interrupt("dyn-timeout")
+		return Undefined()
+	})
+	vm.SetModuleResolver(makeInMemoryResolver(t, map[string]string{
+		"./loop.js": `haltNow(); while (true) {}`,
+	}))
+
+	_, err := vm.RunModuleString("main.js", `
+		export let caught = false;
+		import("./loop.js").catch(() => { caught = true; });
+	`)
+	if _, ok := err.(*InterruptedError); !ok {
+		t.Fatalf("expected *InterruptedError to escape dynamic import().catch(), got %T: %v", err, err)
+	}
+}
+
+func TestES6ModuleDynamicImportOfEvaluatingAsyncDep(t *testing.T) {
+	vm := New()
+	vm.SetModuleResolver(makeInMemoryResolver(t, map[string]string{
+		"./dep.js": `
+			export const v = await Promise.resolve(77);
+		`,
+		"./sib.js": `
+			export const p = import("./dep.js").then(m => m.v);
+		`,
+	}))
+
+	ns, err := vm.RunModuleString("main.js", `
+		import "./dep.js";
+		import { p } from "./sib.js";
+		export const got = await p;
+	`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := ns.Get("got").ToInteger(); got != 77 {
+		t.Fatalf("expected 77, got %d", got)
+	}
+}
+
+func TestES6ModuleRunModulePendingError(t *testing.T) {
+	vm := New()
+	_, err := vm.RunModuleString("pending.js", `
+		await new Promise(() => {});
+		export const x = 1;
+	`)
+	if err != ErrModulePending {
+		t.Fatalf("expected ErrModulePending, got: %v", err)
+	}
+}
+
+func TestES6ModuleAsyncArrowIsNotTLA(t *testing.T) {
+	mp, err := CompileModule("arrow.js", `
+		export const f = async () => await Promise.resolve(1);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mp.hasTLA {
+		t.Fatal("async arrow function with expression body must not mark module as HasTLA")
+	}
+}
+
+func TestES6ModuleNewlineBeforeWithAttributes(t *testing.T) {
+	mp, err := CompileModule("nl.js", "import data from \"./d.json\"\nwith { type: \"json\" };\nexport { data };")
+	if err != nil {
+		t.Fatalf("expected newline before 'with' to parse cleanly, got: %v", err)
+	}
+	reqs := mp.RequestedModuleRequests()
+	if len(reqs) != 1 || reqs[0].Specifier != "./d.json" || reqs[0].Attributes["type"] != "json" {
+		t.Fatalf("unexpected RequestedModuleRequests: %#v", reqs)
+	}
+}
+
+func TestES6ModuleDynamicImportResolverPanicRejectsPromise(t *testing.T) {
+	vm := New()
+	vm.SetModuleResolver(func(ref, spec string) (*ModuleProgram, error) {
+		panic(vm.NewTypeError("custom resolver error"))
+	})
+	ns, err := vm.RunModuleString("main.js", `
+		export let msg = "";
+		try {
+			await import("./anything.js");
+		} catch (e) {
+			msg = String(e);
+		}
+	`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(ns.Get("msg").String(), "custom resolver error") {
+		t.Fatalf("expected rejected promise with custom error, got %q", ns.Get("msg").String())
+	}
+}
+
+func TestES6ModuleTLARejectionNotDoubleReported(t *testing.T) {
+	vm := New()
+	unhandled := 0
+	vm.SetPromiseRejectionTracker(func(p *Promise, op PromiseRejectionOperation) {
+		if op == PromiseRejectionReject {
+			unhandled++
+		}
+	})
+	_, err := vm.RunModuleString("fail.js", `
+		await Promise.resolve();
+		throw new Error("boom");
+	`)
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("expected boom error, got %v", err)
+	}
+	if unhandled != 0 {
+		t.Fatalf("expected 0 unhandled rejection notifications, got %d", unhandled)
+	}
+}
+
+func TestES6ModuleJSONAttributeRejectsJSModule(t *testing.T) {
+	vm := New()
+	vm.SetModuleResolverWithAttributes(func(ref, spec string, attrs map[string]string) (*ModuleProgram, error) {
+		// Deliberately return a JS module instead of a JSON module
+		return CompileModule(spec, `export default 1;`)
+	})
+	_, err := vm.RunModuleString("main.js", `import x from "./fake.json" with { type: "json" };`)
+	if err == nil || !strings.Contains(err.Error(), "TypeError") {
+		t.Fatalf("expected TypeError when non-JSON module returned for type:\"json\", got: %v", err)
+	}
+}

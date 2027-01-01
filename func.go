@@ -922,9 +922,6 @@ func (ar *asyncRunner) onRejected(call FunctionCall) Value {
 
 func (ar *asyncRunner) step(res Value, done bool, ex *Exception) *Exception {
 	r := ar.r
-	if r == nil {
-		r = ar.f.runtime
-	}
 	for {
 		if done || ex != nil {
 			if ex == nil {

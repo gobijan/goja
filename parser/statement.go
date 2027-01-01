@@ -283,12 +283,14 @@ func (self *_parser) parseArrowFunctionBody(async bool) (ast.ConciseBody, []*ast
 	}
 
 	inAsync := self.scope.inAsync
+	inFunction := self.scope.inFunction
 	allowAwait := self.scope.allowAwait
 	allowYield := self.scope.allowYield
 	inFuncParams := self.scope.inFuncParams
 	inGenuineFuncParams := self.scope.inGenuineFuncParams
 	funcParamErrors := self.scope.funcParamErrors
 	self.scope.inAsync = async
+	self.scope.inFunction = true
 	self.scope.allowAwait = async
 	self.scope.allowYield = false
 	self.scope.inFuncParams = false
@@ -296,6 +298,7 @@ func (self *_parser) parseArrowFunctionBody(async bool) (ast.ConciseBody, []*ast
 	self.scope.funcParamErrors = nil
 	defer func() {
 		self.scope.inAsync = inAsync
+		self.scope.inFunction = inFunction
 		self.scope.allowAwait = allowAwait
 		self.scope.allowYield = allowYield
 		self.scope.inFuncParams = inFuncParams

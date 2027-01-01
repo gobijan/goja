@@ -41,17 +41,29 @@ type ImportMetaCustomizer func(moduleName string, meta *Object)
 
 const maxModuleLinkDepth = 1024
 
+// ErrModulePending is returned by Runtime.RunModule when a Top-Level Await module
+// remains pending after draining all synchronous microtasks (e.g. awaiting an unresolved
+// external host Promise). Use Runtime.RunModuleAsync to obtain the evaluation Promise.
+var ErrModulePending = errors.New("module evaluation is still pending")
+
+// ModuleRequest represents an imported or re-exported module specifier together
+// with any import attributes (e.g. `with { type: "json" }`).
+type ModuleRequest struct {
+	Specifier  string
+	Attributes map[string]string
+}
+
 type moduleRequest struct {
 	specifier  string
 	attributes map[string]string
-	key        string // canonical cache key combining specifier + sorted attributes
+	key        string // length-prefixed canonical cache key combining specifier + sorted attributes
 }
 
 func makeModuleRequest(specifier string, attrs map[string]string) moduleRequest {
 	if len(attrs) == 0 {
 		return moduleRequest{
 			specifier: specifier,
-			key:       specifier,
+			key:       fmt.Sprintf("%d:%s", len(specifier), specifier),
 		}
 	}
 	keys := make([]string, 0, len(attrs))
@@ -60,12 +72,10 @@ func makeModuleRequest(specifier string, attrs map[string]string) moduleRequest 
 	}
 	sort.Strings(keys)
 	var sb strings.Builder
-	sb.WriteString(specifier)
+	fmt.Fprintf(&sb, "%d:%s", len(specifier), specifier)
 	for _, k := range keys {
-		sb.WriteByte(0)
-		sb.WriteString(k)
-		sb.WriteByte('=')
-		sb.WriteString(attrs[k])
+		v := attrs[k]
+		fmt.Fprintf(&sb, ";%d:%s=%d:%s", len(k), k, len(v), v)
 	}
 	cp := make(map[string]string, len(attrs))
 	for k, v := range attrs {
@@ -140,11 +150,31 @@ func (m *ModuleProgram) Name() string {
 }
 
 // RequestedModules returns the module specifiers imported or re-exported by this
-// module in source order (per ECMA-262 [[RequestedModules]], preserving duplicates).
+// module in source order.
 func (m *ModuleProgram) RequestedModules() []string {
 	out := make([]string, len(m.requestedModules))
 	for i, r := range m.requestedModules {
 		out[i] = r.specifier
+	}
+	return out
+}
+
+// RequestedModuleRequests returns all module requests (specifier + attributes copy)
+// imported or re-exported by this module in source order.
+func (m *ModuleProgram) RequestedModuleRequests() []ModuleRequest {
+	out := make([]ModuleRequest, len(m.requestedModules))
+	for i, r := range m.requestedModules {
+		var attrs map[string]string
+		if len(r.attributes) > 0 {
+			attrs = make(map[string]string, len(r.attributes))
+			for k, v := range r.attributes {
+				attrs[k] = v
+			}
+		}
+		out[i] = ModuleRequest{
+			Specifier:  r.specifier,
+			Attributes: attrs,
+		}
 	}
 	return out
 }
@@ -154,32 +184,35 @@ func (m *ModuleProgram) RequestedModules() []string {
 // Each Runtime that evaluates the returned ModuleProgram receives its own freshly
 // parsed, mutable JS value.
 func CompileJSONModule(name, src string) (*ModuleProgram, error) {
+	// Strip optional UTF-8 BOM if present, matching JSON module parsing expectations
+	clean := strings.TrimPrefix(src, "\uFEFF")
 	// Validate strict JSON syntax up front per ParseJSONModule
-	d := json.NewDecoder(strings.NewReader(src))
+	d := json.NewDecoder(strings.NewReader(clean))
 	d.UseNumber()
 	var tmp interface{}
 	if err := d.Decode(&tmp); err != nil {
+		offset := 0
+		if se, ok := err.(*json.SyntaxError); ok && se.Offset > 0 {
+			offset = int(se.Offset) - 1
+		}
 		return nil, &CompilerSyntaxError{
 			CompilerError: CompilerError{
-				File:    file.NewFile(name, src, 1),
+				File:    file.NewFile(name, clean, 1),
+				Offset:  offset,
 				Message: fmt.Sprintf("Invalid JSON module: %v", err),
 			},
 		}
 	}
 	if tok, err := d.Token(); err != io.EOF {
-		return nil, &CompilerSyntaxError{
-			CompilerError: CompilerError{
-				File:    file.NewFile(name, src, 1),
-				Message: fmt.Sprintf("Unexpected token at end of JSON module: %v", tok),
-			},
+		msg := fmt.Sprintf("Unexpected token at end of JSON module: %v", tok)
+		if err != nil {
+			msg = fmt.Sprintf("Invalid trailing data in JSON module: %v", err)
 		}
-	}
-	// Go's encoding/json accepts trailing whitespace and standard JSON; validate no invalid JS JSON escapes/numbers via strict decode.
-	if err := validateJSONSyntax(src); err != nil {
 		return nil, &CompilerSyntaxError{
 			CompilerError: CompilerError{
-				File:    file.NewFile(name, src, 1),
-				Message: err.Error(),
+				File:    file.NewFile(name, clean, 1),
+				Offset:  int(d.InputOffset()),
+				Message: msg,
 			},
 		}
 	}
@@ -187,8 +220,8 @@ func CompileJSONModule(name, src string) (*ModuleProgram, error) {
 	mp := &ModuleProgram{
 		name:    name,
 		isJSON:  true,
-		jsonSrc: src,
-		prg:     &Program{src: file.NewFile(name, src, 1)},
+		jsonSrc: clean,
+		prg:     &Program{src: file.NewFile(name, clean, 1)},
 		localExportEntries: []exportEntry{
 			{
 				exportName: "default",
@@ -205,14 +238,6 @@ func CompileJSONModule(name, src string) (*ModuleProgram, error) {
 		},
 	}
 	return mp, nil
-}
-
-func validateJSONSyntax(src string) error {
-	// Quick extra check: Go's json.Decoder matches RFC 8259 well, and Runtime.builtinJSON_parse handles the actual value creation.
-	if !json.Valid([]byte(src)) {
-		return errors.New("Invalid JSON module")
-	}
-	return nil
 }
 
 // ParseModule parses JavaScript source code with the ECMAScript Module goal.
@@ -781,6 +806,7 @@ func (r *Runtime) SetModuleResolver(resolver ModuleResolver) {
 // SetModuleResolverWithAttributes configures a host callback that also receives
 // import attributes (such as `with { type: "json" }`).
 func (r *Runtime) SetModuleResolverWithAttributes(resolver ModuleResolverWithAttributes) {
+	r.moduleResolver = nil
 	r.moduleResolverWithAttributes = resolver
 }
 
@@ -810,14 +836,48 @@ func (r *Runtime) RunModuleString(name, src string) (*Object, error) {
 	return r.RunModule(mp)
 }
 
+func (r *Runtime) resetAbortedAsyncModules() {
+	for _, mod := range r.moduleInstances {
+		if mod.status == moduleEvaluating || mod.status == moduleEvaluatingAsync {
+			mod.status = moduleLinked
+			mod.asyncEvaluation = false
+			mod.topLevelCapability = nil
+			mod.asyncParentModules = nil
+			mod.pendingAsyncDeps = 0
+			mod.cycleRoot = nil
+		}
+	}
+}
+
 // RunModule links and evaluates a compiled ModuleProgram in this Runtime,
 // draining microtasks and returning its Module Namespace exotic object.
+// Returns ErrModulePending if a Top-Level Await module remains pending after
+// draining synchronous microtasks.
 func (r *Runtime) RunModule(mp *ModuleProgram) (ns *Object, err error) {
+	defer func() {
+		if x := recover(); x != nil {
+			if ex := asUncatchableException(x); ex != nil {
+				err = ex
+				ns = nil
+				if len(r.vm.callStack) == 0 {
+					r.leaveAbrupt()
+					r.resetAbortedAsyncModules()
+				}
+			} else {
+				panic(x)
+			}
+		}
+	}()
 	inst := r.getModuleInstance(mp)
 	if err = r.linkModule(inst); err != nil {
 		return nil, err
 	}
 	evalPromise, err := r.evaluateModuleAsync(inst)
+	if evalPromise != nil {
+		// Mark internal evaluation promise as handled so PromiseRejectionTracker
+		// does not double-report an error that RunModule returns directly.
+		evalPromise.self.(*Promise).handled = true
+	}
 	if len(r.vm.callStack) == 0 && !isUncatchableException(err) {
 		if leaveErr := r.leaveSafe(); leaveErr != nil {
 			if err == nil || isUncatchableException(leaveErr) {
@@ -825,35 +885,28 @@ func (r *Runtime) RunModule(mp *ModuleProgram) (ns *Object, err error) {
 			}
 		}
 	}
+	if isUncatchableException(err) {
+		if len(r.vm.callStack) == 0 {
+			r.resetAbortedAsyncModules()
+		}
+		return nil, err
+	}
 	if err != nil {
 		return nil, err
 	}
 	if evalPromise != nil {
 		p := evalPromise.self.(*Promise)
-		if p.state == PromiseStateRejected {
-			return nil, &Exception{val: p.result}
+		switch p.state {
+		case PromiseStateRejected:
+			return nil, r.vm.exceptionFromValue(p.result)
+		case PromiseStatePending:
+			return nil, ErrModulePending
 		}
 	}
 	return r.getModuleNamespace(inst)
 }
 
-// RunModuleAsync links and evaluates a compiled ModuleProgram, returning the
-// evaluation Promise (which resolves to the Module Namespace exotic object or
-// rejects with any evaluation error).
-func (r *Runtime) RunModuleAsync(mp *ModuleProgram) (*Promise, error) {
-	inst := r.getModuleInstance(mp)
-	if err := r.linkModule(inst); err != nil {
-		return nil, err
-	}
-	cap := r.newPromiseCapability(r.getPromise())
-	evalPromise, err := r.evaluateModuleAsync(inst)
-	if err != nil {
-		if isUncatchableException(err) {
-			return nil, err
-		}
-		cap.reject(r.errorToValue(err))
-		return cap.promise.self.(*Promise), nil
-	}
+func (r *Runtime) wireNamespacePromise(inst *moduleInstance, evalPromise *Object, cap *promiseCapability) {
 	if evalPromise != nil {
 		evalPromise.self.(*Promise).addReactions(
 			&promiseReaction{
@@ -884,8 +937,46 @@ func (r *Runtime) RunModuleAsync(mp *ModuleProgram) (*Promise, error) {
 			cap.resolve(ns)
 		}
 	}
+}
+
+// RunModuleAsync links and evaluates a compiled ModuleProgram, returning the
+// evaluation Promise (which resolves to the Module Namespace exotic object or
+// rejects with any evaluation error).
+func (r *Runtime) RunModuleAsync(mp *ModuleProgram) (res *Promise, err error) {
+	defer func() {
+		if x := recover(); x != nil {
+			if ex := asUncatchableException(x); ex != nil {
+				err = ex
+				res = nil
+				if len(r.vm.callStack) == 0 {
+					r.leaveAbrupt()
+					r.resetAbortedAsyncModules()
+				}
+			} else {
+				panic(x)
+			}
+		}
+	}()
+	inst := r.getModuleInstance(mp)
+	if err = r.linkModule(inst); err != nil {
+		return nil, err
+	}
+	cap := r.newPromiseCapability(r.getPromise())
+	evalPromise, evalErr := r.evaluateModuleAsync(inst)
+	if evalErr != nil {
+		if isUncatchableException(evalErr) {
+			if len(r.vm.callStack) == 0 {
+				r.resetAbortedAsyncModules()
+			}
+			return nil, evalErr
+		}
+		cap.reject(r.errorToValue(evalErr))
+	} else {
+		r.wireNamespacePromise(inst, evalPromise, cap)
+	}
 	if len(r.vm.callStack) == 0 {
 		if leaveErr := r.leaveSafe(); leaveErr != nil {
+			r.resetAbortedAsyncModules()
 			return nil, leaveErr
 		}
 	}
@@ -935,14 +1026,24 @@ func (r *Runtime) getModuleInstance(mp *ModuleProgram) *moduleInstance {
 	return inst
 }
 
-func (r *Runtime) resolveModuleByName(referrerName string, req moduleRequest) (*moduleInstance, error) {
+func (r *Runtime) resolveModuleByName(referrerName string, req moduleRequest, isDynamic bool) (*moduleInstance, error) {
 	var mp *ModuleProgram
 	var err error
 	if r.moduleResolverWithAttributes != nil {
-		mp, err = r.moduleResolverWithAttributes(referrerName, req.specifier, req.attributes)
+		var attrsCopy map[string]string
+		if len(req.attributes) > 0 {
+			attrsCopy = make(map[string]string, len(req.attributes))
+			for k, v := range req.attributes {
+				attrsCopy[k] = v
+			}
+		}
+		mp, err = r.moduleResolverWithAttributes(referrerName, req.specifier, attrsCopy)
 	} else if r.moduleResolver != nil {
 		if len(req.attributes) > 0 {
-			return nil, &Exception{val: r.NewTypeError("Import attributes are not supported by the configured module resolver")}
+			if isDynamic {
+				return nil, &Exception{val: r.NewTypeError("Import attributes are not supported by the configured module resolver")}
+			}
+			return nil, &Exception{val: r.newSyntaxError("Import attributes are not supported by the configured module resolver")}
 		}
 		mp, err = r.moduleResolver(referrerName, req.specifier)
 	} else {
@@ -954,6 +1055,9 @@ func (r *Runtime) resolveModuleByName(referrerName string, req moduleRequest) (*
 	if mp == nil {
 		return nil, &Exception{val: r.newSyntaxError(fmt.Sprintf("Module '%s' not found", req.specifier))}
 	}
+	if req.attributes["type"] == "json" && !mp.isJSON {
+		return nil, &Exception{val: r.NewTypeError("Expected a JSON module for import attribute type \"json\"")}
+	}
 	return r.getModuleInstance(mp), nil
 }
 
@@ -963,7 +1067,7 @@ func (r *Runtime) resolveImportedModule(referrer *moduleInstance, req moduleRequ
 			return cached, nil
 		}
 	}
-	inst, err := r.resolveModuleByName(referrer.prg.name, req)
+	inst, err := r.resolveModuleByName(referrer.prg.name, req, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1312,6 +1416,12 @@ func (r *Runtime) evaluateModuleAsync(m *moduleInstance) (evalPromise *Object, r
 	if m.topLevelCapability != nil {
 		return m.topLevelCapability.promise, nil
 	}
+	if m.status == moduleEvaluatingAsync {
+		// Module is already asynchronously evaluating (started as a dependency);
+		// attach a topLevelCapability so callers (e.g. dynamic import()) await its completion.
+		m.topLevelCapability = r.newPromiseCapability(r.getPromise())
+		return m.topLevelCapability.promise, nil
+	}
 	if m.status == moduleEvaluated {
 		return nil, m.evalError
 	}
@@ -1478,7 +1588,7 @@ func (r *Runtime) executeAsyncModule(m *moduleInstance) {
 		&promiseReaction{
 			typ: promiseReactionReject,
 			handler: &jobCallback{callback: func(call FunctionCall) Value {
-				r.asyncModuleExecutionRejected(m, &Exception{val: call.Argument(0)})
+				r.asyncModuleExecutionRejected(m, r.vm.exceptionFromValue(call.Argument(0)))
 				return _undefined
 			}},
 		},
@@ -1536,6 +1646,9 @@ func (r *Runtime) asyncModuleExecutionFulfilled(m *moduleInstance) {
 		} else {
 			err := r.executeSyncModule(anc)
 			if err != nil {
+				if isUncatchableException(err) {
+					panic(err)
+				}
 				r.asyncModuleExecutionRejected(anc, err)
 			} else {
 				anc.asyncEvaluation = false
@@ -1566,7 +1679,7 @@ func (r *Runtime) asyncModuleExecutionRejected(m *moduleInstance, err error) {
 }
 
 // evalDynamicImport implements ECMA-262 §13.3.10.1 EvaluateImportCall(specifier, options)
-func (r *Runtime) evalDynamicImport(referrerName string, specVal, optsVal Value) *Object {
+func (r *Runtime) evalDynamicImport(referrerMod *moduleInstance, referrerName string, specVal, optsVal Value) *Object {
 	cap := r.newPromiseCapability(r.getPromise())
 
 	var spec string
@@ -1619,50 +1732,44 @@ func (r *Runtime) evalDynamicImport(referrerName string, specVal, optsVal Value)
 
 	req := makeModuleRequest(spec, attrs)
 	r.enqueuePromiseJob(func() {
-		inst, err := r.resolveModuleByName(referrerName, req)
-		if err != nil {
-			cap.reject(r.errorToValue(err))
-			return
-		}
-		if err = r.linkModule(inst); err != nil {
-			cap.reject(r.errorToValue(err))
-			return
-		}
-		evalPromise, err := r.evaluateModuleAsync(inst)
-		if err != nil {
-			cap.reject(r.errorToValue(err))
-			return
-		}
-		if evalPromise != nil {
-			evalPromise.self.(*Promise).addReactions(
-				&promiseReaction{
-					typ: promiseReactionFulfill,
-					handler: &jobCallback{callback: func(FunctionCall) Value {
-						ns, nsErr := r.getModuleNamespace(inst)
-						if nsErr != nil {
-							cap.reject(r.errorToValue(nsErr))
-						} else {
-							cap.resolve(ns)
-						}
-						return _undefined
-					}},
-				},
-				&promiseReaction{
-					typ: promiseReactionReject,
-					handler: &jobCallback{callback: func(call FunctionCall) Value {
-						cap.reject(call.Argument(0))
-						return _undefined
-					}},
-				},
-			)
-		} else {
-			ns, nsErr := r.getModuleNamespace(inst)
-			if nsErr != nil {
-				cap.reject(r.errorToValue(nsErr))
-			} else {
-				cap.resolve(ns)
+		var inst *moduleInstance
+		var evalPromise *Object
+		var err error
+		jobEx := r.vm.try(func() {
+			if referrerMod != nil && referrerMod.resolvedDeps != nil {
+				if cached, ok := referrerMod.resolvedDeps[req.key]; ok {
+					inst = cached
+				}
 			}
+			if inst == nil {
+				inst, err = r.resolveModuleByName(referrerName, req, true)
+				if err != nil {
+					return
+				}
+				if referrerMod != nil {
+					if referrerMod.resolvedDeps == nil {
+						referrerMod.resolvedDeps = make(map[string]*moduleInstance)
+					}
+					referrerMod.resolvedDeps[req.key] = inst
+				}
+			}
+			if err = r.linkModule(inst); err != nil {
+				return
+			}
+			evalPromise, err = r.evaluateModuleAsync(inst)
+		})
+		if jobEx != nil {
+			cap.reject(jobEx.val)
+			return
 		}
+		if err != nil {
+			if isUncatchableException(err) {
+				panic(err)
+			}
+			cap.reject(r.errorToValue(err))
+			return
+		}
+		r.wireNamespacePromise(inst, evalPromise, cap)
 	})
 
 	return cap.promise

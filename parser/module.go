@@ -365,8 +365,9 @@ func (self *_parser) parseNamedExports() []*ast.ExportSpecifier {
 }
 
 func (self *_parser) parseWithClause() []*ast.ImportAttribute {
-	// WithClause : [no LineTerminator here] with { AttributesList? }
-	if self.implicitSemicolon || self.token != token.WITH {
+	// WithClause : with { AttributesList? }
+	// Per ES2025 import-attributes, a LineTerminator IS permitted before 'with'.
+	if self.token != token.WITH {
 		return nil
 	}
 	self.next() // consume 'with'

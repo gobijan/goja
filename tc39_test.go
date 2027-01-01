@@ -146,7 +146,10 @@ var (
 	// Path prefixes of tests that are run despite having a blacklisted feature.
 	featuresBlackListExceptions = map[string][]string{
 		// async generators are not supported yet, but for-await-of is
-		"async-iteration": {"test/language/statements/for-await-of/"},
+		"async-iteration": {
+			"test/language/statements/for-await-of/",
+			"test/language/module-code/top-level-await/syntax/for-await-",
+		},
 	}
 )
 
@@ -421,7 +424,7 @@ func (ctx *tc39TestCtx) runTC39Test(name, src string, meta *tc39Meta, t testing.
 			case "parse", "early":
 				phaseOk = phase == "parse"
 			case "resolution":
-				phaseOk = phase == "resolution" || phase == "parse"
+				phaseOk = phase == "resolution"
 			case "runtime":
 				phaseOk = phase == "runtime"
 			default:

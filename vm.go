@@ -3414,7 +3414,7 @@ func (_dynamicImport) exec(vm *vm) {
 	vm.stack[vm.sp] = nil
 	vm.stack[vm.sp+1] = nil
 
-	p := vm.r.evalDynamicImport(vm.currentReferrerName(), specVal, optsVal)
+	p := vm.r.evalDynamicImport(vm.currentModule(), vm.currentReferrerName(), specVal, optsVal)
 	vm.push(p)
 	vm.pc++
 }
