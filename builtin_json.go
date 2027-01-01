@@ -31,6 +31,9 @@ func (r *Runtime) builtinJSON_parse(call FunctionCall) Value {
 		jp := &jsonSourceParser{r: r, s: src}
 		node, err := jp.parse()
 		if err != nil {
+			if errors.Is(err, errJSONDepth) {
+				panic(r.newError(r.getRangeError(), err.Error()))
+			}
 			panic(r.newError(r.getSyntaxError(), err.Error()))
 		}
 		root := r.NewObject()
@@ -73,6 +76,8 @@ type jsonSourceParser struct {
 }
 
 const maxJSONParseDepth = 10000
+
+var errJSONDepth = errors.New("Maximum JSON nesting depth exceeded")
 
 func (p *jsonSourceParser) skipWS() {
 	for p.pos < len(p.s) {
@@ -142,7 +147,7 @@ func (p *jsonSourceParser) parseValue() (*jsonParseNode, error) {
 func (p *jsonSourceParser) parseObject() (*jsonParseNode, error) {
 	p.depth++
 	if p.depth > maxJSONParseDepth {
-		return nil, errors.New("Maximum JSON nesting depth exceeded")
+		return nil, errJSONDepth
 	}
 	defer func() { p.depth-- }()
 
@@ -194,7 +199,7 @@ func (p *jsonSourceParser) parseObject() (*jsonParseNode, error) {
 func (p *jsonSourceParser) parseArray() (*jsonParseNode, error) {
 	p.depth++
 	if p.depth > maxJSONParseDepth {
-		return nil, errors.New("Maximum JSON nesting depth exceeded")
+		return nil, errJSONDepth
 	}
 	defer func() { p.depth-- }()
 

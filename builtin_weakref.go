@@ -6,6 +6,17 @@ import (
 	"weak"
 )
 
+// FinalizationErrorHandler is called when a FinalizationRegistry cleanup callback
+// throws an uncaught ECMAScript exception.
+type FinalizationErrorHandler func(err *Exception)
+
+// SetFinalizationErrorHandler registers a handler for uncaught exceptions thrown
+// by FinalizationRegistry cleanup callbacks. Setting it to nil disables reporting.
+// This method (as Runtime in general) is not goroutine-safe.
+func (r *Runtime) SetFinalizationErrorHandler(handler FinalizationErrorHandler) {
+	r.finalizationErrorHandler = handler
+}
+
 func (r *Runtime) canBeHeldWeakly(v Value) bool {
 	switch v := v.(type) {
 	case *Object:
@@ -16,27 +27,33 @@ func (r *Runtime) canBeHeldWeakly(v Value) bool {
 	return false
 }
 
-func (r *Runtime) addToKeptObjects(v Value) {
-	r.keptAlive = append(r.keptAlive, v)
-}
-
 type weakRefObject struct {
 	baseObject
-	objPtr weak.Pointer[Object]
-	symPtr weak.Pointer[Symbol]
-	isSym  bool
+	objPtr    weak.Pointer[Object]
+	symPtr    weak.Pointer[Symbol]
+	keptEpoch uint64
+	isSym     bool
+}
+
+func (w *weakRefObject) keepTarget(v Value) {
+	r := w.val.runtime
+	epoch := r.keptAliveEpoch + 1
+	if w.keptEpoch != epoch {
+		w.keptEpoch = epoch
+		r.keptAlive = append(r.keptAlive, v)
+	}
 }
 
 func (w *weakRefObject) deref() Value {
 	if w.isSym {
 		if sym := w.symPtr.Value(); sym != nil {
-			w.val.runtime.addToKeptObjects(sym)
+			w.keepTarget(sym)
 			return sym
 		}
 		return _undefined
 	}
 	if obj := w.objPtr.Value(); obj != nil {
-		w.val.runtime.addToKeptObjects(obj)
+		w.keepTarget(obj)
 		return obj
 	}
 	return _undefined
@@ -71,7 +88,7 @@ func (r *Runtime) builtin_newWeakRef(args []Value, newTarget *Object) *Object {
 		wr.symPtr = weak.Make(t)
 		wr.isSym = true
 	}
-	r.addToKeptObjects(target)
+	wr.keepTarget(target)
 	return o
 }
 
@@ -79,7 +96,7 @@ func (r *Runtime) weakRefProto_deref(call FunctionCall) Value {
 	thisObj := r.toObject(call.This)
 	wr, ok := thisObj.self.(*weakRefObject)
 	if !ok {
-		panic(r.NewTypeError("Method WeakRef.prototype.deref called on incompatible receiver"))
+		panic(r.NewTypeError("Method WeakRef.prototype.deref called on incompatible receiver %s", r.objectproto_toString(FunctionCall{This: call.This})))
 	}
 	return wr.deref()
 }
@@ -116,7 +133,6 @@ func (r *Runtime) getWeakRef() *Object {
 // FinalizationRegistry (ECMA-262 §26.2)
 
 type finRegCell struct {
-	id         uint64
 	heldValue  Value
 	tokenObj   weak.Pointer[Object]
 	tokenSym   weak.Pointer[Symbol]
@@ -129,7 +145,30 @@ type finalizationRegistryState struct {
 	mu          sync.Mutex
 	nextID      uint64
 	cells       map[uint64]*finRegCell
+	objTokens   map[weak.Pointer[Object]]map[uint64]struct{}
+	symTokens   map[weak.Pointer[Symbol]]map[uint64]struct{}
 	pendingHeld []Value
+}
+
+func (s *finalizationRegistryState) removeTokenIndexLocked(id uint64, c *finRegCell) {
+	if !c.hasToken {
+		return
+	}
+	if c.tokenIsSym {
+		if set, ok := s.symTokens[c.tokenSym]; ok {
+			delete(set, id)
+			if len(set) == 0 {
+				delete(s.symTokens, c.tokenSym)
+			}
+		}
+	} else {
+		if set, ok := s.objTokens[c.tokenObj]; ok {
+			delete(set, id)
+			if len(set) == 0 {
+				delete(s.objTokens, c.tokenObj)
+			}
+		}
+	}
 }
 
 type finalizationRegistryObject struct {
@@ -177,7 +216,7 @@ func (r *Runtime) finalizationRegistryProto_register(call FunctionCall) Value {
 	thisObj := r.toObject(call.This)
 	fr, ok := thisObj.self.(*finalizationRegistryObject)
 	if !ok {
-		panic(r.NewTypeError("Method FinalizationRegistry.prototype.register called on incompatible receiver"))
+		panic(r.NewTypeError("Method FinalizationRegistry.prototype.register called on incompatible receiver %s", r.objectproto_toString(FunctionCall{This: call.This})))
 	}
 	target := call.Argument(0)
 	if !r.canBeHeldWeakly(target) {
@@ -198,17 +237,36 @@ func (r *Runtime) finalizationRegistryProto_register(call FunctionCall) Value {
 	st.nextID++
 	id := st.nextID
 	cell := &finRegCell{
-		id:        id,
 		heldValue: heldValue,
 		hasToken:  hasToken,
 	}
 	if hasToken {
 		switch tok := unregisterToken.(type) {
 		case *Object:
-			cell.tokenObj = weak.Make(tok)
+			wp := weak.Make(tok)
+			cell.tokenObj = wp
+			if st.objTokens == nil {
+				st.objTokens = make(map[weak.Pointer[Object]]map[uint64]struct{})
+			}
+			set := st.objTokens[wp]
+			if set == nil {
+				set = make(map[uint64]struct{})
+				st.objTokens[wp] = set
+			}
+			set[id] = struct{}{}
 		case *Symbol:
-			cell.tokenSym = weak.Make(tok)
+			wp := weak.Make(tok)
+			cell.tokenSym = wp
 			cell.tokenIsSym = true
+			if st.symTokens == nil {
+				st.symTokens = make(map[weak.Pointer[Symbol]]map[uint64]struct{})
+			}
+			set := st.symTokens[wp]
+			if set == nil {
+				set = make(map[uint64]struct{})
+				st.symTokens[wp] = set
+			}
+			set[id] = struct{}{}
 		}
 	}
 
@@ -224,6 +282,7 @@ func (r *Runtime) finalizationRegistryProto_register(call FunctionCall) Value {
 		s.mu.Lock()
 		if c, exists := s.cells[arg.id]; exists {
 			delete(s.cells, arg.id)
+			s.removeTokenIndexLocked(arg.id, c)
 			s.pendingHeld = append(s.pendingHeld, c.heldValue)
 		}
 		s.mu.Unlock()
@@ -245,43 +304,40 @@ func (r *Runtime) finalizationRegistryProto_unregister(call FunctionCall) Value 
 	thisObj := r.toObject(call.This)
 	fr, ok := thisObj.self.(*finalizationRegistryObject)
 	if !ok {
-		panic(r.NewTypeError("Method FinalizationRegistry.prototype.unregister called on incompatible receiver"))
+		panic(r.NewTypeError("Method FinalizationRegistry.prototype.unregister called on incompatible receiver %s", r.objectproto_toString(FunctionCall{This: call.This})))
 	}
 	unregisterToken := call.Argument(0)
 	if !r.canBeHeldWeakly(unregisterToken) {
 		panic(r.NewTypeError("Invalid value used as FinalizationRegistry unregisterToken"))
 	}
 
-	var wantObj *Object
-	var wantSym *Symbol
-	wantIsSym := false
-	switch tok := unregisterToken.(type) {
-	case *Object:
-		wantObj = tok
-	case *Symbol:
-		wantSym = tok
-		wantIsSym = true
-	}
-
 	removed := false
 	st := fr.state
 	st.mu.Lock()
-	for id, cell := range st.cells {
-		if !cell.hasToken || cell.tokenIsSym != wantIsSym {
-			continue
+	switch tok := unregisterToken.(type) {
+	case *Object:
+		wp := weak.Make(tok)
+		if set, ok := st.objTokens[wp]; ok {
+			for id := range set {
+				if cell, exists := st.cells[id]; exists {
+					cell.cleanup.Stop()
+					delete(st.cells, id)
+					removed = true
+				}
+			}
+			delete(st.objTokens, wp)
 		}
-		if wantIsSym {
-			if cell.tokenSym.Value() == wantSym {
-				cell.cleanup.Stop()
-				delete(st.cells, id)
-				removed = true
+	case *Symbol:
+		wp := weak.Make(tok)
+		if set, ok := st.symTokens[wp]; ok {
+			for id := range set {
+				if cell, exists := st.cells[id]; exists {
+					cell.cleanup.Stop()
+					delete(st.cells, id)
+					removed = true
+				}
 			}
-		} else {
-			if cell.tokenObj.Value() == wantObj {
-				cell.cleanup.Stop()
-				delete(st.cells, id)
-				removed = true
-			}
+			delete(st.symTokens, wp)
 		}
 	}
 	st.mu.Unlock()
@@ -292,10 +348,11 @@ func (r *Runtime) finalizationRegistryProto_unregister(call FunctionCall) Value 
 	return valueFalse
 }
 
-func (r *Runtime) drainFinalizationRegistries() {
+func (r *Runtime) drainFinalizationRegistries() bool {
 	if len(r.finalizationRegistries) == 0 {
-		return
+		return false
 	}
+	ran := false
 	hasDead := false
 	// Use index-based loop so callbacks creating new registries are also visited
 	// without invalidating iteration.
@@ -307,19 +364,28 @@ func (r *Runtime) drainFinalizationRegistries() {
 		}
 
 		st := fr.state
-		st.mu.Lock()
-		if len(st.pendingHeld) == 0 {
+		for {
+			st.mu.Lock()
+			if len(st.pendingHeld) == 0 {
+				st.mu.Unlock()
+				break
+			}
+			held := st.pendingHeld[0]
+			st.pendingHeld[0] = nil
+			st.pendingHeld = st.pendingHeld[1:]
+			if len(st.pendingHeld) == 0 {
+				st.pendingHeld = nil
+			}
 			st.mu.Unlock()
-			continue
-		}
-		pending := st.pendingHeld
-		st.pendingHeld = nil
-		st.mu.Unlock()
 
-		for _, held := range pending {
-			_ = r.vm.try(func() {
+			ran = true
+			if ex := r.vm.try(func() {
 				fr.callback(FunctionCall{This: _undefined, Arguments: []Value{held}})
-			})
+			}); ex != nil {
+				if r.finalizationErrorHandler != nil {
+					r.finalizationErrorHandler(ex)
+				}
+			}
 		}
 	}
 	if hasDead {
@@ -333,6 +399,7 @@ func (r *Runtime) drainFinalizationRegistries() {
 		clear(r.finalizationRegistries[n:])
 		r.finalizationRegistries = r.finalizationRegistries[:n]
 	}
+	return ran
 }
 
 func (r *Runtime) createFinalizationRegistryProto(val *Object) objectImpl {

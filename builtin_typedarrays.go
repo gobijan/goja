@@ -5,6 +5,7 @@ import (
 	stdhex "encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"sync"
 	"unsafe"
@@ -12,55 +13,41 @@ import (
 	"github.com/dop251/goja/unistring"
 )
 
+const maxArrayBufferLen = min(int64(1<<40), int64(math.MaxInt))
+
 type typedArraySortCtx struct {
-	ta           *typedArrayObject
-	length       int
-	compare      func(FunctionCall) Value
-	needValidate bool
-	detached     bool
+	ta      *typedArrayObject
+	length  int
+	compare func(FunctionCall) Value
 }
 
 func (ctx *typedArraySortCtx) Len() int {
 	return ctx.length
 }
 
-func (ctx *typedArraySortCtx) checkDetached() {
-	if !ctx.detached && ctx.needValidate {
-		ctx.detached = !ctx.ta.viewedArrayBuf.ensureNotDetached(false)
-		ctx.needValidate = false
-	}
-}
-
 func (ctx *typedArraySortCtx) Less(i, j int) bool {
-	ctx.checkDetached()
-	if ctx.detached {
-		return false
-	}
 	offset := ctx.ta.offset
 	if ctx.compare != nil {
-		x := ctx.ta.typedArray.get(offset + i)
-		y := ctx.ta.typedArray.get(offset + j)
-		res := toNumberValue(nilSafe(ctx.compare(FunctionCall{
-			This:      _undefined,
-			Arguments: []Value{x, y},
-		})))
-		ctx.needValidate = true
-		if i, ok := res.(valueInt); ok {
-			return i < 0
-		}
-		return res.ToFloat() < 0
+		return compareTypedArrayValues(ctx.compare, ctx.ta.typedArray.get(offset+i), ctx.ta.typedArray.get(offset+j))
 	}
 
 	return ctx.ta.typedArray.less(offset+i, offset+j)
 }
 
 func (ctx *typedArraySortCtx) Swap(i, j int) {
-	ctx.checkDetached()
-	if ctx.detached {
-		return
-	}
 	offset := ctx.ta.offset
 	ctx.ta.typedArray.swap(offset+i, offset+j)
+}
+
+func compareTypedArrayValues(compare func(FunctionCall) Value, x, y Value) bool {
+	res := toNumberValue(nilSafe(compare(FunctionCall{
+		This:      _undefined,
+		Arguments: []Value{x, y},
+	})))
+	if iv, ok := res.(valueInt); ok {
+		return iv < 0
+	}
+	return res.ToFloat() < 0
 }
 
 func allocByteSlice(size int) (b []byte) {
@@ -75,33 +62,32 @@ func (r *Runtime) builtin_newArrayBuffer(args []Value, newTarget *Object) *Objec
 	if newTarget == nil {
 		panic(r.needNew("ArrayBuffer"))
 	}
-	var byteLength int
+	var byteLength int64
 	if len(args) > 0 {
-		byteLength = r.toIndex(args[0])
+		byteLength = r.toIndex64(args[0])
 	}
 	var resizable bool
-	var maxByteLength int
+	var maxByteLength int64
 	if len(args) > 1 {
 		if opts, ok := args[1].(*Object); ok {
 			if v := opts.self.getStr("maxByteLength", nil); v != nil && v != _undefined {
-				maxByteLength = r.toIndex(v)
+				maxByteLength = r.toIndex64(v)
 				resizable = true
 			}
 		}
 	}
-	if resizable {
-		if byteLength > maxByteLength {
-			panic(r.newErrorf(r.getRangeError(), "Invalid ArrayBuffer length: %d exceeds maxByteLength %d", byteLength, maxByteLength))
-		}
-		if int64(maxByteLength) > 1<<40 {
-			panic(r.newErrorf(r.getRangeError(), "Invalid ArrayBuffer maxByteLength: %d", maxByteLength))
-		}
+	if resizable && byteLength > maxByteLength {
+		panic(r.newErrorf(r.getRangeError(), "Invalid ArrayBuffer length: %d exceeds maxByteLength %d", byteLength, maxByteLength))
 	}
-	b := r._newArrayBuffer(r.getPrototypeFromCtor(newTarget, r.getArrayBuffer(), r.getArrayBufferPrototype()), nil)
+	proto := r.getPrototypeFromCtor(newTarget, r.getArrayBuffer(), r.getArrayBufferPrototype())
+	if byteLength >= maxArrayBufferLen || (resizable && maxByteLength >= maxArrayBufferLen) {
+		panic(r.newErrorf(r.getRangeError(), "Invalid ArrayBuffer length"))
+	}
+	b := r._newArrayBuffer(proto, nil)
 	b.resizable = resizable
-	b.maxByteLen = maxByteLength
+	b.maxByteLen = int(maxByteLength)
 	if byteLength > 0 {
-		b.data = allocByteSlice(byteLength)
+		b.data = allocByteSlice(int(byteLength))
 	}
 	return b.val
 }
@@ -292,19 +278,19 @@ func (r *Runtime) newDataView(args []Value, newTarget *Object) *Object {
 		byteOffset = r.toIndex(offsetArg)
 	}
 	buffer.ensureNotDetached(true)
-	if byteOffset > len(buffer.data) {
+	bufByteLen := len(buffer.data)
+	if byteOffset > bufByteLen {
 		panic(r.newErrorf(r.getRangeError(), "Start offset %d is outside the bounds of the buffer", byteOffset))
 	}
 	if len(args) > 2 && args[2] != nil && args[2] != _undefined {
 		byteLen = r.toIndex(args[2])
-		buffer.ensureNotDetached(true)
-		if safeAdd32(byteOffset, byteLen) > len(buffer.data) {
+		if safeAdd32(byteOffset, byteLen) > bufByteLen {
 			panic(r.newErrorf(r.getRangeError(), "Invalid DataView length %d", byteLen))
 		}
 	} else if buffer.resizable {
 		autoLength = true
 	} else {
-		byteLen = len(buffer.data) - byteOffset
+		byteLen = bufByteLen - byteOffset
 	}
 	proto := r.getPrototypeFromCtor(newTarget, r.getDataView(), r.getDataViewPrototype())
 	buffer.ensureNotDetached(true)
@@ -1163,6 +1149,7 @@ func (r *Runtime) typedArrayProto_set(call FunctionCall) Value {
 			if x := srcLen + targetOffset; x < 0 || x > targetLen {
 				panic(r.newError(r.getRangeError(), "Source is too large"))
 			}
+			checkTypedArrayMixBigInt(src, ta)
 			if srcLen == 0 {
 				return _undefined
 			}
@@ -1170,7 +1157,6 @@ func (r *Runtime) typedArrayProto_set(call FunctionCall) Value {
 				copy(ta.viewedArrayBuf.data[(ta.offset+targetOffset)*ta.elemSize:],
 					src.viewedArrayBuf.data[src.offset*src.elemSize:(src.offset+srcLen)*src.elemSize])
 			} else {
-				checkTypedArrayMixBigInt(src, ta)
 				curSrc := uintptr(unsafe.Pointer(&src.viewedArrayBuf.data[src.offset*src.elemSize]))
 				endSrc := curSrc + uintptr(srcLen*src.elemSize)
 				curDst := uintptr(unsafe.Pointer(&ta.viewedArrayBuf.data[(ta.offset+targetOffset)*ta.elemSize]))
@@ -1322,14 +1308,7 @@ func (r *Runtime) typedArrayProto_sort(call FunctionCall) Value {
 				items[i] = ta.typedArray.get(ta.offset + i)
 			}
 			sort.SliceStable(items, func(i, j int) bool {
-				res := toNumberValue(nilSafe(compareFn(FunctionCall{
-					This:      _undefined,
-					Arguments: []Value{items[i], items[j]},
-				})))
-				if iv, ok := res.(valueInt); ok {
-					return iv < 0
-				}
-				return res.ToFloat() < 0
+				return compareTypedArrayValues(compareFn, items[i], items[j])
 			})
 			for j := 0; j < l; j++ {
 				if ta.isValidIntegerIndex(j) {
@@ -1443,13 +1422,23 @@ func (r *Runtime) typedArrayProto_with(call FunctionCall) Value {
 	}
 
 	a := r.typedArrayCreate(ta.defaultCtor, intToValue(int64(length)))
-	for k := 0; k < length; k++ {
-		if k == actualIndex {
-			a.typedArray.set(k, numericValue)
-		} else if ta.isValidIntegerIndex(k) {
-			a.typedArray.set(k, ta.typedArray.get(ta.offset+k))
-		} else {
-			a.typedArray.set(k, _undefined)
+	if length == 0 {
+		return a.val
+	}
+	if ta.getLength() >= length {
+		copy(a.viewedArrayBuf.data, ta.viewedArrayBuf.data[ta.offset*ta.elemSize:(ta.offset+length)*ta.elemSize])
+		if actualIndex < length {
+			a.typedArray.set(actualIndex, numericValue)
+		}
+	} else {
+		for k := 0; k < length; k++ {
+			if k == actualIndex {
+				a.typedArray.set(k, numericValue)
+			} else if ta.isValidIntegerIndex(k) {
+				a.typedArray.set(k, ta.typedArray.get(ta.offset+k))
+			} else {
+				a.typedArray.set(k, _undefined)
+			}
 		}
 	}
 	return a.val

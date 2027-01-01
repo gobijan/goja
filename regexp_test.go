@@ -1435,6 +1435,10 @@ func TestRegexpMatchIndices(t *testing.T) {
 	// Without /d flag, indices is undefined
 	assert.sameValue(/a/.exec("a").indices, undefined);
 	assert.sameValue(/a/.hasIndices, false);
+
+	// RegExp.prototype.toString preserves the /d flag in canonical order
+	assert.sameValue(String(/a/d), "/a/d");
+	assert.sameValue(String(/a/yusmigd), "/a/dgimsuy");
 	`
 	testScriptWithTestLib(SCRIPT, _undefined, t)
 }

@@ -216,10 +216,12 @@ type Runtime struct {
 	vm   *vm
 	hash *maphash.Hash
 
-	jobQueue  []func()
-	keptAlive []Value
+	jobQueue       []func()
+	keptAlive      []Value
+	keptAliveEpoch uint64
 
-	finalizationRegistries []weak.Pointer[finalizationRegistryObject]
+	finalizationRegistries   []weak.Pointer[finalizationRegistryObject]
+	finalizationErrorHandler FinalizationErrorHandler
 
 	promiseRejectionTracker PromiseRejectionTracker
 	asyncContextTracker     AsyncContextTracker
@@ -3320,8 +3322,7 @@ func (r *Runtime) getHash() *maphash.Hash {
 	return r.hash
 }
 
-// called when the top level function returns normally (i.e. control is passed outside the Runtime).
-func (r *Runtime) leave() {
+func (r *Runtime) runJobs() {
 	var jobs []func()
 	for len(r.jobQueue) > 0 {
 		jobs, r.jobQueue = r.jobQueue, jobs[:0]
@@ -3329,16 +3330,25 @@ func (r *Runtime) leave() {
 			job()
 		}
 	}
+}
+
+// called when the top level function returns normally (i.e. control is passed outside the Runtime).
+func (r *Runtime) leave() {
+	r.runJobs()
+	if r.drainFinalizationRegistries() {
+		r.runJobs()
+	}
 	r.jobQueue = nil
 	r.keptAlive = nil
+	r.keptAliveEpoch++
 	r.vm.stack = nil
-	r.drainFinalizationRegistries()
 }
 
 // called when the top level function returns (i.e. control is passed outside the Runtime) but it was due to an interrupt
 func (r *Runtime) leaveAbrupt() {
 	r.jobQueue = nil
 	r.keptAlive = nil
+	r.keptAliveEpoch++
 	r.ClearInterrupt()
 }
 

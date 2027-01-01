@@ -1517,6 +1517,26 @@ func TestResizableArrayBuffer(t *testing.T) {
 	assert.throws(RangeError, () => r2.resize(9));
 	assert.throws(RangeError, () => r2.transfer(9));
 	assert.sameValue(r2.detached, false);
+
+	// Prototype lookup runs before allocation limit check (K1)
+	function DummyError() {}
+	const throwingTarget = Object.defineProperty(function() {}.bind(null), "prototype", {
+		get() { throw new DummyError(); }
+	});
+	assert.throws(DummyError, () => Reflect.construct(ArrayBuffer, [0, { maxByteLength: 7 * 1125899906842624 }], throwingTarget));
+
+	// TypedArray.prototype.set checks BigInt mismatch even for empty sources (W2)
+	assert.throws(TypeError, () => new BigInt64Array(1).set(new Uint8Array(0)));
+	assert.throws(TypeError, () => new Uint8Array(1).set(new BigInt64Array(0)));
+
+	// DataView constructor validates byteLength against buffer length before ToIndex(byteLength) (N1)
+	const dvBuf = new ArrayBuffer(4, { maxByteLength: 16 });
+	assert.throws(RangeError, () => new DataView(dvBuf, 0, {
+		valueOf() {
+			dvBuf.resize(16);
+			return 8;
+		}
+	}));
 	`
 	testScriptWithTestLib(SCRIPT, _undefined, t)
 }

@@ -202,6 +202,10 @@ func TestJSONParseReviverContextSource(t *testing.T) {
 	assert.sameValue(parsed.big, 9007199254740993n);
 	assert.sameValue(parsed.arr[1], 99);
 	assert.sameValue(seen.length, 8);
+
+	// Excessive nesting depth with reviver throws RangeError
+	const deep = "[".repeat(10005) + "]".repeat(10005);
+	assert.throws(RangeError, () => JSON.parse(deep, (k, v) => v));
 	`
 	testScriptWithTestLib(SCRIPT, _undefined, t)
 }

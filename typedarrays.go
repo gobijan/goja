@@ -104,6 +104,7 @@ func (a ArrayBuffer) toValue(r *Runtime) Value {
 
 // Bytes returns the underlying []byte for this ArrayBuffer.
 // For detached ArrayBuffers returns nil.
+// Note: for resizable ArrayBuffers, calling resize() may zero, shrink, or reallocate the backing slice.
 func (a ArrayBuffer) Bytes() []byte {
 	return a.buf.data
 }
@@ -1265,10 +1266,7 @@ func (a *typedArrayObject) getIdx(idx valueInt, receiver Value) Value {
 }
 
 func (a *typedArrayObject) isValidIntegerIndex(idx int) bool {
-	if idx < 0 || a.isOutOfBounds() {
-		return false
-	}
-	return idx < a.getLength()
+	return idx >= 0 && idx < a.getLength()
 }
 
 func (a *typedArrayObject) isBigInt() bool {
@@ -1799,7 +1797,18 @@ func (o *arrayBufferObject) resize(newByteLen int) {
 		o.data = o.data[:newByteLen]
 		clear(o.data[oldLen:])
 	} else {
-		newData := allocByteSlice(newByteLen)
+		newCap := newByteLen
+		if doubled := cap(o.data) * 2; doubled > newCap {
+			newCap = doubled
+		}
+		if newCap > o.maxByteLen {
+			newCap = o.maxByteLen
+		}
+		// Round capacity up to a multiple of 8 bytes for alignment of multi-byte views.
+		if rem := newCap & 7; rem != 0 && newCap <= math.MaxInt-8 {
+			newCap += 8 - rem
+		}
+		newData := make([]byte, newByteLen, newCap)
 		copy(newData, o.data)
 		o.data = newData
 	}
