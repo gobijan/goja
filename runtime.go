@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"time"
+	"weak"
 
 	"golang.org/x/text/collate"
 
@@ -84,10 +85,12 @@ type global struct {
 	BigInt64Array     *Object
 	BigUint64Array    *Object
 
-	WeakSet *Object
-	WeakMap *Object
-	Map     *Object
-	Set     *Object
+	WeakSet              *Object
+	WeakMap              *Object
+	WeakRef              *Object
+	FinalizationRegistry *Object
+	Map                  *Object
+	Set                  *Object
 
 	Error          *Object
 	AggregateError *Object
@@ -111,14 +114,16 @@ type global struct {
 	DatePrototype     *Object
 	SymbolPrototype   *Object
 
-	ArrayBufferPrototype *Object
-	DataViewPrototype    *Object
-	TypedArrayPrototype  *Object
-	WeakSetPrototype     *Object
-	WeakMapPrototype     *Object
-	MapPrototype         *Object
-	SetPrototype         *Object
-	PromisePrototype     *Object
+	ArrayBufferPrototype          *Object
+	DataViewPrototype             *Object
+	TypedArrayPrototype           *Object
+	WeakSetPrototype              *Object
+	WeakMapPrototype              *Object
+	WeakRefPrototype              *Object
+	FinalizationRegistryPrototype *Object
+	MapPrototype                  *Object
+	SetPrototype                  *Object
+	PromisePrototype              *Object
 
 	GeneratorFunctionPrototype *Object
 	GeneratorFunction          *Object
@@ -211,7 +216,10 @@ type Runtime struct {
 	vm   *vm
 	hash *maphash.Hash
 
-	jobQueue []func()
+	jobQueue  []func()
+	keptAlive []Value
+
+	finalizationRegistries []weak.Pointer[finalizationRegistryObject]
 
 	promiseRejectionTracker PromiseRejectionTracker
 	asyncContextTracker     AsyncContextTracker
@@ -3322,12 +3330,15 @@ func (r *Runtime) leave() {
 		}
 	}
 	r.jobQueue = nil
+	r.keptAlive = nil
 	r.vm.stack = nil
+	r.drainFinalizationRegistries()
 }
 
 // called when the top level function returns (i.e. control is passed outside the Runtime) but it was due to an interrupt
 func (r *Runtime) leaveAbrupt() {
 	r.jobQueue = nil
+	r.keptAlive = nil
 	r.ClearInterrupt()
 }
 

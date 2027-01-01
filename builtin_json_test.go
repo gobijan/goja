@@ -168,3 +168,40 @@ func BenchmarkJSONStringify(b *testing.B) {
 		stringify(nil, o)
 	}
 }
+
+func TestJSONParseReviverContextSource(t *testing.T) {
+	const SCRIPT = `
+	const seen = [];
+	const parsed = JSON.parse('{"big":9007199254740993,"str":"a\\nb","flag":true,"nil":null,"arr":[1.0,2]}', function(key, value, context) {
+		seen.push(key);
+		if (key === "big") {
+			assert.sameValue(context.source, "9007199254740993");
+			return BigInt(context.source);
+		}
+		if (key === "str") {
+			assert.sameValue(context.source, '"a\\nb"');
+		}
+		if (key === "flag") {
+			assert.sameValue(context.source, "true");
+		}
+		if (key === "nil") {
+			assert.sameValue(context.source, "null");
+		}
+		if (key === "0" && Array.isArray(this)) {
+			assert.sameValue(context.source, "1.0");
+			this[1] = 99; // forward modification clears context.source for index 1
+		}
+		if (key === "1" && Array.isArray(this)) {
+			assert.sameValue("source" in context, false);
+		}
+		if (key === "arr" || key === "") {
+			assert.sameValue("source" in context, false);
+		}
+		return value;
+	});
+	assert.sameValue(parsed.big, 9007199254740993n);
+	assert.sameValue(parsed.arr[1], 99);
+	assert.sameValue(seen.length, 8);
+	`
+	testScriptWithTestLib(SCRIPT, _undefined, t)
+}

@@ -67,21 +67,11 @@ var (
 		"test/built-ins/RegExp/CharacterClassEscapes/character-class-digit-class-escape-positive-cases.js":          true,
 		"test/built-ins/RegExp/CharacterClassEscapes/character-class-digit-class-escape-negative-cases.js":          true,
 		"test/built-ins/RegExp/CharacterClassEscapes/character-class-non-whitespace-class-escape-positive-cases.js": true,
-
-		// JSON (reviver)
-		"test/built-ins/JSON/rawJSON/bigint-raw-json-can-be-stringified.js":         true,
-		"test/built-ins/JSON/parse/reviver-forward-modifies-object.js":              true,
-		"test/built-ins/JSON/parse/reviver-context-source-primitive-literal.js":     true,
-		"test/built-ins/JSON/parse/reviver-context-source-object-literal.js":        true,
-		"test/built-ins/JSON/parse/reviver-context-source-array-literal.js":         true,
-		"test/built-ins/JSON/parse/reviver-call-args-after-forward-modification.js": true,
 	}
 
 	featuresBlackList = []string{
-		"resizable-arraybuffer",
 		"regexp-duplicate-named-groups",
 		"regexp-unicode-property-escapes",
-		"regexp-match-indices",
 		"regexp-modifiers",
 		"legacy-regexp",
 		"tail-call-optimization",
@@ -90,8 +80,6 @@ var (
 		"Atomics",
 		"Atomics.waitAsync",
 		"Atomics.pause",
-		"FinalizationRegistry",
-		"WeakRef",
 		"ShadowRealm",
 		"SharedArrayBuffer",
 		"decorators",

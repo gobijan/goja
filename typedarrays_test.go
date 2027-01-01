@@ -1420,3 +1420,103 @@ func TestDetachedTypedArrayOwnKeys(t *testing.T) {
 		t.Fatalf("Unexpected own property names: %v", names)
 	}
 }
+
+func TestResizableArrayBuffer(t *testing.T) {
+	const SCRIPT = `
+	const rab = new ArrayBuffer(4, { maxByteLength: 16 });
+	assert.sameValue(rab.resizable, true);
+	assert.sameValue(rab.byteLength, 4);
+	assert.sameValue(rab.maxByteLength, 16);
+
+	const fixed = new ArrayBuffer(4);
+	assert.sameValue(fixed.resizable, false);
+	assert.sameValue(fixed.maxByteLength, 4);
+	assert.throws(TypeError, () => fixed.resize(4));
+
+	// Length-tracking and fixed-length views
+	const trackU16 = new Uint16Array(rab);
+	const fixedU8 = new Uint8Array(rab, 0, 4);
+	const trackDV = new DataView(rab);
+	const offsetTrackU8 = new Uint8Array(rab, 4);
+
+	assert.sameValue(trackU16.length, 2);
+	assert.sameValue(fixedU8.length, 4);
+	assert.sameValue(trackDV.byteLength, 4);
+	assert.sameValue(offsetTrackU8.length, 0);
+
+	// Grow and verify zero-fill
+	fixedU8.set([1, 2, 3, 4]);
+	rab.resize(9);
+	assert.sameValue(rab.byteLength, 9);
+	assert.sameValue(trackU16.length, 4); // floor(9/2) = 4
+	assert.sameValue(trackDV.byteLength, 9);
+	assert.sameValue(offsetTrackU8.length, 5);
+	assert.sameValue(offsetTrackU8[0], 0);
+	offsetTrackU8[0] = 99;
+
+	// Shrink below fixed view and below offsetTrackU8 offset -> OOB
+	rab.resize(2);
+	assert.sameValue(fixedU8.length, 0);
+	assert.sameValue(fixedU8.byteLength, 0);
+	assert.sameValue(fixedU8.byteOffset, 0);
+	assert.sameValue(fixedU8[0], undefined);
+	assert.sameValue(offsetTrackU8.length, 0);
+	assert.sameValue(offsetTrackU8.byteOffset, 0);
+	assert.throws(TypeError, () => fixedU8.slice());
+	assert.throws(TypeError, () => offsetTrackU8.fill(1));
+	assert.sameValue(trackU16.length, 1);
+
+	// Regrow -> previously shrunk bytes must be zeroed, fixed view comes back in bounds
+	rab.resize(8);
+	assert.sameValue(fixedU8.length, 4);
+	assert.sameValue(fixedU8[0], 1);
+	assert.sameValue(fixedU8[1], 2);
+	assert.sameValue(fixedU8[2], 0);
+	assert.sameValue(fixedU8[3], 0);
+	assert.sameValue(offsetTrackU8[0], 0);
+
+	// Resizable-backed TypedArrays cannot be made non-extensible
+	assert.throws(TypeError, () => Object.preventExtensions(trackU16));
+	assert.throws(TypeError, () => Object.preventExtensions(fixedU8));
+
+	// subarray preserves autoLength when end is omitted
+	const sub = trackU16.subarray(1);
+	assert.sameValue(sub.length, 3);
+	rab.resize(12);
+	assert.sameValue(sub.length, 5);
+
+	// sort with comparator that shrinks buffer
+	const sbuf = new ArrayBuffer(8, { maxByteLength: 16 });
+	const su8 = new Uint8Array(sbuf);
+	su8.set([5, 3, 4, 1, 2, 8, 7, 6]);
+	su8.sort((a, b) => {
+		if (sbuf.byteLength > 4) sbuf.resize(4);
+		return a - b;
+	});
+	assert.sameValue(su8.join(","), "1,2,3,4");
+
+	// transfer preserves resizability, transferToFixedLength does not
+	const t1 = rab.transfer(6);
+	assert.sameValue(rab.detached, true);
+	assert.sameValue(rab.resizable, true);
+	assert.sameValue(rab.maxByteLength, 0);
+	assert.sameValue(t1.resizable, true);
+	assert.sameValue(t1.byteLength, 6);
+	assert.sameValue(t1.maxByteLength, 16);
+
+	const t2 = t1.transferToFixedLength(4);
+	assert.sameValue(t1.detached, true);
+	assert.sameValue(t2.resizable, false);
+	assert.sameValue(t2.byteLength, 4);
+	assert.sameValue(t2.maxByteLength, 4);
+
+	// Exceeding maxByteLength throws RangeError
+	assert.throws(RangeError, () => new ArrayBuffer(8, { maxByteLength: 4 }));
+	assert.throws(RangeError, () => new ArrayBuffer(0, { maxByteLength: 7 * 1125899906842624 }));
+	const r2 = new ArrayBuffer(4, { maxByteLength: 8 });
+	assert.throws(RangeError, () => r2.resize(9));
+	assert.throws(RangeError, () => r2.transfer(9));
+	assert.sameValue(r2.detached, false);
+	`
+	testScriptWithTestLib(SCRIPT, _undefined, t)
+}

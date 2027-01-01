@@ -18,7 +18,27 @@ import (
 const hex = "0123456789abcdef"
 
 func (r *Runtime) builtinJSON_parse(call FunctionCall) Value {
-	d := json.NewDecoder(strings.NewReader(call.Argument(0).toString().String()))
+	src := call.Argument(0).toString().String()
+
+	var reviver func(FunctionCall) Value
+	if arg1 := call.Argument(1); arg1 != _undefined {
+		if o, ok := arg1.(*Object); ok {
+			reviver, _ = o.self.assertCallable()
+		}
+	}
+
+	if reviver != nil {
+		jp := &jsonSourceParser{r: r, s: src}
+		node, err := jp.parse()
+		if err != nil {
+			panic(r.newError(r.getSyntaxError(), err.Error()))
+		}
+		root := r.NewObject()
+		createDataPropertyOrThrow(root, stringEmpty, node.val)
+		return r.builtinJSON_reviveWalk(reviver, root, stringEmpty, node)
+	}
+
+	d := json.NewDecoder(strings.NewReader(src))
 	// Read numbers as text: decoding them as float64 fails for values that
 	// overflow it (e.g. 1e400), which JSON.parse must turn into Infinity.
 	d.UseNumber()
@@ -35,19 +55,252 @@ func (r *Runtime) builtinJSON_parse(call FunctionCall) Value {
 		panic(r.newErrorf(r.getSyntaxError(), "Unexpected token at the end: %v", tok))
 	}
 
-	var reviver func(FunctionCall) Value
-
-	if arg1 := call.Argument(1); arg1 != _undefined {
-		reviver, _ = arg1.ToObject(r).self.assertCallable()
-	}
-
-	if reviver != nil {
-		root := r.NewObject()
-		createDataPropertyOrThrow(root, stringEmpty, value)
-		return r.builtinJSON_reviveWalk(reviver, root, stringEmpty)
-	}
-
 	return value
+}
+
+type jsonParseNode struct {
+	val      Value
+	source   string
+	elements []*jsonParseNode
+	entries  map[unistring.String]*jsonParseNode
+}
+
+type jsonSourceParser struct {
+	r     *Runtime
+	s     string
+	pos   int
+	depth int
+}
+
+const maxJSONParseDepth = 10000
+
+func (p *jsonSourceParser) skipWS() {
+	for p.pos < len(p.s) {
+		switch p.s[p.pos] {
+		case ' ', '\t', '\r', '\n':
+			p.pos++
+		default:
+			return
+		}
+	}
+}
+
+func (p *jsonSourceParser) parse() (*jsonParseNode, error) {
+	p.skipWS()
+	if p.pos >= len(p.s) {
+		return nil, errors.New("Unexpected end of JSON input")
+	}
+	node, err := p.parseValue()
+	if err != nil {
+		return nil, err
+	}
+	p.skipWS()
+	if p.pos < len(p.s) {
+		return nil, fmt.Errorf("Unexpected token %q at position %d", p.s[p.pos], p.pos)
+	}
+	return node, nil
+}
+
+func (p *jsonSourceParser) parseValue() (*jsonParseNode, error) {
+	p.skipWS()
+	if p.pos >= len(p.s) {
+		return nil, errors.New("Unexpected end of JSON input")
+	}
+	switch p.s[p.pos] {
+	case '{':
+		return p.parseObject()
+	case '[':
+		return p.parseArray()
+	case '"':
+		return p.parseString()
+	case 't':
+		if strings.HasPrefix(p.s[p.pos:], "true") {
+			p.pos += 4
+			return &jsonParseNode{val: valueTrue, source: "true"}, nil
+		}
+		return nil, fmt.Errorf("Unexpected token at position %d", p.pos)
+	case 'f':
+		if strings.HasPrefix(p.s[p.pos:], "false") {
+			p.pos += 5
+			return &jsonParseNode{val: valueFalse, source: "false"}, nil
+		}
+		return nil, fmt.Errorf("Unexpected token at position %d", p.pos)
+	case 'n':
+		if strings.HasPrefix(p.s[p.pos:], "null") {
+			p.pos += 4
+			return &jsonParseNode{val: _null, source: "null"}, nil
+		}
+		return nil, fmt.Errorf("Unexpected token at position %d", p.pos)
+	default:
+		if p.s[p.pos] == '-' || (p.s[p.pos] >= '0' && p.s[p.pos] <= '9') {
+			return p.parseNumber()
+		}
+		return nil, fmt.Errorf("Unexpected token %q at position %d", p.s[p.pos], p.pos)
+	}
+}
+
+func (p *jsonSourceParser) parseObject() (*jsonParseNode, error) {
+	p.depth++
+	if p.depth > maxJSONParseDepth {
+		return nil, errors.New("Maximum JSON nesting depth exceeded")
+	}
+	defer func() { p.depth-- }()
+
+	p.pos++ // '{'
+	p.skipWS()
+	obj := p.r.NewObject()
+	entries := make(map[unistring.String]*jsonParseNode)
+	if p.pos < len(p.s) && p.s[p.pos] == '}' {
+		p.pos++
+		return &jsonParseNode{val: obj, entries: entries}, nil
+	}
+	for {
+		p.skipWS()
+		if p.pos >= len(p.s) || p.s[p.pos] != '"' {
+			return nil, fmt.Errorf("Expected string key at position %d", p.pos)
+		}
+		keyNode, err := p.parseString()
+		if err != nil {
+			return nil, err
+		}
+		p.skipWS()
+		if p.pos >= len(p.s) || p.s[p.pos] != ':' {
+			return nil, fmt.Errorf("Expected ':' at position %d", p.pos)
+		}
+		p.pos++
+		valNode, err := p.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		key := keyNode.val.string()
+		obj.self._putProp(key, valNode.val, true, true, true)
+		entries[key] = valNode
+
+		p.skipWS()
+		if p.pos >= len(p.s) {
+			return nil, errors.New("Unexpected end of JSON input")
+		}
+		if p.s[p.pos] == '}' {
+			p.pos++
+			return &jsonParseNode{val: obj, entries: entries}, nil
+		}
+		if p.s[p.pos] != ',' {
+			return nil, fmt.Errorf("Expected ',' or '}' at position %d", p.pos)
+		}
+		p.pos++
+	}
+}
+
+func (p *jsonSourceParser) parseArray() (*jsonParseNode, error) {
+	p.depth++
+	if p.depth > maxJSONParseDepth {
+		return nil, errors.New("Maximum JSON nesting depth exceeded")
+	}
+	defer func() { p.depth-- }()
+
+	p.pos++ // '['
+	p.skipWS()
+	var vals []Value
+	var elems []*jsonParseNode
+	if p.pos < len(p.s) && p.s[p.pos] == ']' {
+		p.pos++
+		return &jsonParseNode{val: p.r.newArrayValues(vals), elements: elems}, nil
+	}
+	for {
+		elemNode, err := p.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		vals = append(vals, elemNode.val)
+		elems = append(elems, elemNode)
+
+		p.skipWS()
+		if p.pos >= len(p.s) {
+			return nil, errors.New("Unexpected end of JSON input")
+		}
+		if p.s[p.pos] == ']' {
+			p.pos++
+			return &jsonParseNode{val: p.r.newArrayValues(vals), elements: elems}, nil
+		}
+		if p.s[p.pos] != ',' {
+			return nil, fmt.Errorf("Expected ',' or ']' at position %d", p.pos)
+		}
+		p.pos++
+	}
+}
+
+func (p *jsonSourceParser) parseString() (*jsonParseNode, error) {
+	start := p.pos
+	p.pos++ // '"'
+	for p.pos < len(p.s) {
+		c := p.s[p.pos]
+		if c == '"' {
+			p.pos++
+			raw := p.s[start:p.pos]
+			var decoded string
+			if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+				return nil, err
+			}
+			return &jsonParseNode{val: newStringValue(decoded), source: raw}, nil
+		}
+		if c < 0x20 {
+			return nil, fmt.Errorf("Invalid control character in JSON string at position %d", p.pos)
+		}
+		if c == '\\' {
+			p.pos++
+			if p.pos >= len(p.s) {
+				return nil, errors.New("Unexpected end of JSON input")
+			}
+		}
+		p.pos++
+	}
+	return nil, errors.New("Unterminated JSON string")
+}
+
+func (p *jsonSourceParser) parseNumber() (*jsonParseNode, error) {
+	start := p.pos
+	if p.s[p.pos] == '-' {
+		p.pos++
+		if p.pos >= len(p.s) {
+			return nil, errors.New("Unexpected end of JSON input")
+		}
+	}
+	if p.s[p.pos] == '0' {
+		p.pos++
+	} else if p.s[p.pos] >= '1' && p.s[p.pos] <= '9' {
+		for p.pos < len(p.s) && p.s[p.pos] >= '0' && p.s[p.pos] <= '9' {
+			p.pos++
+		}
+	} else {
+		return nil, fmt.Errorf("Invalid JSON number at position %d", p.pos)
+	}
+	if p.pos < len(p.s) && p.s[p.pos] == '.' {
+		p.pos++
+		if p.pos >= len(p.s) || p.s[p.pos] < '0' || p.s[p.pos] > '9' {
+			return nil, fmt.Errorf("Invalid JSON number at position %d", p.pos)
+		}
+		for p.pos < len(p.s) && p.s[p.pos] >= '0' && p.s[p.pos] <= '9' {
+			p.pos++
+		}
+	}
+	if p.pos < len(p.s) && (p.s[p.pos] == 'e' || p.s[p.pos] == 'E') {
+		p.pos++
+		if p.pos < len(p.s) && (p.s[p.pos] == '+' || p.s[p.pos] == '-') {
+			p.pos++
+		}
+		if p.pos >= len(p.s) || p.s[p.pos] < '0' || p.s[p.pos] > '9' {
+			return nil, fmt.Errorf("Invalid JSON number at position %d", p.pos)
+		}
+		for p.pos < len(p.s) && p.s[p.pos] >= '0' && p.s[p.pos] <= '9' {
+			p.pos++
+		}
+	}
+	raw := p.s[start:p.pos]
+	f, err := strconv.ParseFloat(raw, 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return nil, err
+	}
+	return &jsonParseNode{val: floatToValue(f), source: raw}, nil
 }
 
 func (r *Runtime) builtinJSON_decodeToken(d *json.Decoder, tok json.Token) (Value, error) {
@@ -145,35 +398,47 @@ func (r *Runtime) builtinJSON_decodeArray(d *json.Decoder) (*Object, error) {
 	return r.newArrayValues(arrayValue), nil
 }
 
-func (r *Runtime) builtinJSON_reviveWalk(reviver func(FunctionCall) Value, holder *Object, name Value) Value {
+func (r *Runtime) builtinJSON_reviveWalk(reviver func(FunctionCall) Value, holder *Object, name Value, parseNode *jsonParseNode) Value {
 	value := nilSafe(holder.get(name, nil))
+	context := r.NewObject()
 
+	matched := parseNode != nil && parseNode.val != nil && value.SameAs(parseNode.val)
 	if object, ok := value.(*Object); ok {
 		if isArray(object) {
 			length := toLength(object.self.getStr("length", nil))
 			for index := int64(0); index < length; index++ {
-				name := asciiString(strconv.FormatInt(index, 10))
-				value := r.builtinJSON_reviveWalk(reviver, object, name)
-				if value == _undefined {
-					object.delete(name, false)
+				elemName := asciiString(strconv.FormatInt(index, 10))
+				var childNode *jsonParseNode
+				if matched && index < int64(len(parseNode.elements)) {
+					childNode = parseNode.elements[index]
+				}
+				newElem := r.builtinJSON_reviveWalk(reviver, object, elemName, childNode)
+				if newElem == _undefined {
+					object.delete(elemName, false)
 				} else {
-					createDataProperty(object, name, value)
+					createDataProperty(object, elemName, newElem)
 				}
 			}
 		} else {
-			for _, name := range object.self.stringKeys(false, nil) {
-				value := r.builtinJSON_reviveWalk(reviver, object, name)
-				if value == _undefined {
-					object.self.deleteStr(name.string(), false)
+			for _, propName := range object.self.stringKeys(false, nil) {
+				var childNode *jsonParseNode
+				if matched && parseNode.entries != nil {
+					childNode = parseNode.entries[propName.string()]
+				}
+				newElem := r.builtinJSON_reviveWalk(reviver, object, propName, childNode)
+				if newElem == _undefined {
+					object.self.deleteStr(propName.string(), false)
 				} else {
-					createDataProperty(object, name, value)
+					createDataProperty(object, propName, newElem)
 				}
 			}
 		}
+	} else if matched && parseNode.source != "" {
+		createDataProperty(context, asciiString("source"), newStringValue(parseNode.source))
 	}
 	return reviver(FunctionCall{
 		This:      holder,
-		Arguments: []Value{name, value},
+		Arguments: []Value{name, value, context},
 	})
 }
 

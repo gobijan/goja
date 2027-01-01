@@ -29,8 +29,10 @@ type typedArrayObjectCtor func(buf *arrayBufferObject, offset, length int, proto
 
 type arrayBufferObject struct {
 	baseObject
-	detached bool
-	data     []byte
+	detached   bool
+	resizable  bool
+	maxByteLen int
+	data       []byte
 }
 
 // ArrayBuffer is a Go wrapper around ECMAScript ArrayBuffer. Calling Runtime.ToValue() on it
@@ -44,6 +46,7 @@ type dataViewObject struct {
 	baseObject
 	viewedArrayBuf      *arrayBufferObject
 	byteLen, byteOffset int
+	autoLength          bool
 }
 
 type typedArray interface {
@@ -84,6 +87,7 @@ type typedArrayObject struct {
 	defaultCtor    *Object
 	length, offset int
 	elemSize       int
+	autoLength     bool
 	typedArray     typedArray
 }
 
@@ -1134,11 +1138,60 @@ func (a *bigUint64Array) exportType() reflect.Type {
 	return typeBigUint64Array
 }
 
-func (a *typedArrayObject) _getIdx(idx int) Value {
-	if 0 <= idx && idx < a.length {
-		if !a.viewedArrayBuf.ensureNotDetached(false) {
-			return nil
+func (a *typedArrayObject) isOutOfBounds() bool {
+	if a.viewedArrayBuf.detached {
+		return true
+	}
+	bufByteLen := len(a.viewedArrayBuf.data)
+	byteStart := a.offset * a.elemSize
+	if a.autoLength {
+		return byteStart > bufByteLen
+	}
+	return byteStart+a.length*a.elemSize > bufByteLen
+}
+
+func (a *typedArrayObject) getLength() int {
+	if a.viewedArrayBuf.detached {
+		return 0
+	}
+	bufByteLen := len(a.viewedArrayBuf.data)
+	byteStart := a.offset * a.elemSize
+	if a.autoLength {
+		if byteStart > bufByteLen {
+			return 0
 		}
+		return (bufByteLen - byteStart) / a.elemSize
+	}
+	if byteStart+a.length*a.elemSize > bufByteLen {
+		return 0
+	}
+	return a.length
+}
+
+func (a *typedArrayObject) validate() int {
+	if a.viewedArrayBuf.detached {
+		a.val.runtime.typeErrorResult(true, "ArrayBuffer is detached")
+	}
+	if a.isOutOfBounds() {
+		a.val.runtime.typeErrorResult(true, "TypedArray is out of bounds")
+	}
+	return a.getLength()
+}
+
+func (a *typedArrayObject) isFixedLength() bool {
+	return !a.autoLength && !a.viewedArrayBuf.resizable
+}
+
+func (a *typedArrayObject) preventExtensions(throw bool) bool {
+	if !a.isFixedLength() {
+		a.val.runtime.typeErrorResult(throw, "Cannot prevent extensions on a TypedArray backed by a resizable ArrayBuffer")
+		return false
+	}
+	return a.baseObject.preventExtensions(throw)
+}
+
+func (a *typedArrayObject) _getIdx(idx int) Value {
+	if a.isValidIntegerIndex(idx) {
 		return a.typedArray.get(idx + a.offset)
 	}
 	return nil
@@ -1212,12 +1265,10 @@ func (a *typedArrayObject) getIdx(idx valueInt, receiver Value) Value {
 }
 
 func (a *typedArrayObject) isValidIntegerIndex(idx int) bool {
-	if a.viewedArrayBuf.ensureNotDetached(false) {
-		if idx >= 0 && idx < a.length {
-			return true
-		}
+	if idx < 0 || a.isOutOfBounds() {
+		return false
 	}
-	return false
+	return idx < a.getLength()
 }
 
 func (a *typedArrayObject) isBigInt() bool {
@@ -1361,7 +1412,7 @@ func (a *typedArrayObject) deleteStr(name unistring.String, throw bool) bool {
 }
 
 func (a *typedArrayObject) deleteIdx(idx valueInt, throw bool) bool {
-	if a.viewedArrayBuf.ensureNotDetached(false) && idx >= 0 && int64(idx) < int64(a.length) {
+	if a.isValidIntegerIndex(toIntClamp(int64(idx))) {
 		a.val.runtime.typeErrorResult(throw, "Cannot delete property '%d' of %s", idx, a.val.String())
 		return false
 	}
@@ -1370,13 +1421,14 @@ func (a *typedArrayObject) deleteIdx(idx valueInt, throw bool) bool {
 }
 
 func (a *typedArrayObject) stringKeys(all bool, accum []Value) []Value {
-	if !a.viewedArrayBuf.ensureNotDetached(false) {
+	if a.isOutOfBounds() {
 		return a.baseObject.stringKeys(all, accum)
 	}
+	l := a.getLength()
 	if accum == nil {
-		accum = make([]Value, 0, a.length)
+		accum = make([]Value, 0, l)
 	}
-	for i := 0; i < a.length; i++ {
+	for i := 0; i < l; i++ {
 		accum = append(accum, asciiString(strconv.Itoa(i)))
 	}
 	return a.baseObject.stringKeys(all, accum)
@@ -1405,23 +1457,60 @@ func (a *typedArrayObject) iterateStringKeys() iterNextFunc {
 
 func (a *typedArrayObject) exportToArrayOrSlice(dst reflect.Value, typ reflect.Type, ctx *objectExportCtx) error {
 	if typ == typeBytes {
-		dst.Set(reflect.ValueOf(a.viewedArrayBuf.data[a.offset*a.elemSize : (a.offset+a.length)*a.elemSize]))
+		if a.isOutOfBounds() {
+			dst.Set(reflect.ValueOf([]byte{}))
+			return nil
+		}
+		l := a.getLength()
+		dst.Set(reflect.ValueOf(a.viewedArrayBuf.data[a.offset*a.elemSize : (a.offset+l)*a.elemSize]))
 		return nil
 	}
 	return a.baseObject.exportToArrayOrSlice(dst, typ, ctx)
 }
 
 func (a *typedArrayObject) export(_ *objectExportCtx) interface{} {
-	return a.typedArray.export(a.offset, a.length)
+	if a.isOutOfBounds() {
+		return a.typedArray.export(0, 0)
+	}
+	return a.typedArray.export(a.offset, a.getLength())
 }
 
 func (a *typedArrayObject) exportType() reflect.Type {
 	return a.typedArray.exportType()
 }
 
+func (o *dataViewObject) isOutOfBounds() bool {
+	if o.viewedArrayBuf.detached {
+		return true
+	}
+	bufByteLen := len(o.viewedArrayBuf.data)
+	if o.autoLength {
+		return o.byteOffset > bufByteLen
+	}
+	return o.byteOffset+o.byteLen > bufByteLen
+}
+
+func (o *dataViewObject) viewByteLength() int {
+	if o.autoLength {
+		return len(o.viewedArrayBuf.data) - o.byteOffset
+	}
+	return o.byteLen
+}
+
+func (o *dataViewObject) ensureInBounds() {
+	o.viewedArrayBuf.ensureNotDetached(true)
+	if o.isOutOfBounds() {
+		o.val.runtime.typeErrorResult(true, "DataView is out of bounds")
+	}
+}
+
 func (o *dataViewObject) exportToArrayOrSlice(dst reflect.Value, typ reflect.Type, ctx *objectExportCtx) error {
 	if typ == typeBytes {
-		dst.Set(reflect.ValueOf(o.viewedArrayBuf.data[o.byteOffset : o.byteOffset+o.byteLen]))
+		if o.isOutOfBounds() {
+			dst.Set(reflect.ValueOf([]byte{}))
+			return nil
+		}
+		dst.Set(reflect.ValueOf(o.viewedArrayBuf.data[o.byteOffset : o.byteOffset+o.viewByteLength()]))
 		return nil
 	}
 	return o.baseObject.exportToArrayOrSlice(dst, typ, ctx)
@@ -1500,8 +1589,9 @@ func (r *Runtime) newBigUint64ArrayObject(buf *arrayBufferObject, offset, length
 }
 
 func (o *dataViewObject) getIdxAndByteOrder(getIdx int, littleEndianVal Value, size int) (int, byteOrder) {
-	o.viewedArrayBuf.ensureNotDetached(true)
-	if getIdx+size > o.byteLen {
+	o.ensureInBounds()
+	viewSize := o.viewByteLength()
+	if getIdx > viewSize-size {
 		panic(o.val.runtime.newErrorf(o.val.runtime.getRangeError(), "Index %d is out of bounds", getIdx))
 	}
 	getIdx += o.byteOffset
@@ -1698,6 +1788,21 @@ func (o *arrayBufferObject) setInt8(idx int, val int8) {
 func (o *arrayBufferObject) detach() {
 	o.data = nil
 	o.detached = true
+}
+
+func (o *arrayBufferObject) resize(newByteLen int) {
+	oldLen := len(o.data)
+	if newByteLen <= oldLen {
+		clear(o.data[newByteLen:])
+		o.data = o.data[:newByteLen]
+	} else if newByteLen <= cap(o.data) {
+		o.data = o.data[:newByteLen]
+		clear(o.data[oldLen:])
+	} else {
+		newData := allocByteSlice(newByteLen)
+		copy(newData, o.data)
+		o.data = newData
+	}
 }
 
 func (o *arrayBufferObject) exportType() reflect.Type {

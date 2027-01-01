@@ -1394,3 +1394,47 @@ func BenchmarkRegexpSingleExec(b *testing.B) {
 	})
 
 }
+
+func TestRegexpMatchIndices(t *testing.T) {
+	const SCRIPT = `
+	const re = /(?<word>[a-z]+)(?<opt>\d+)?/dg;
+	assert.sameValue(re.hasIndices, true);
+	assert.sameValue(re.flags, "dg");
+
+	const m1 = re.exec("foo bar42");
+	assert.sameValue(m1[0], "foo");
+	assert.sameValue(m1.indices[0][0], 0);
+	assert.sameValue(m1.indices[0][1], 3);
+	assert.sameValue(m1.indices[1][0], 0);
+	assert.sameValue(m1.indices[1][1], 3);
+	assert.sameValue(m1.indices[2], undefined);
+	assert.sameValue(m1.indices.groups.word[0], 0);
+	assert.sameValue(m1.indices.groups.word[1], 3);
+	assert.sameValue(m1.indices.groups.opt, undefined);
+	assert.sameValue(Object.getPrototypeOf(m1.indices.groups), null);
+
+	const m2 = re.exec("foo bar42");
+	assert.sameValue(m2[0], "bar42");
+	assert.sameValue(m2.indices[0][0], 4);
+	assert.sameValue(m2.indices[0][1], 9);
+	assert.sameValue(m2.indices.groups.word[0], 4);
+	assert.sameValue(m2.indices.groups.word[1], 7);
+	assert.sameValue(m2.indices.groups.opt[0], 7);
+	assert.sameValue(m2.indices.groups.opt[1], 9);
+
+	// Unicode surrogate pairs use UTF-16 code unit indices
+	const ure = /(?<emoji>😀)(b)/du;
+	const um = ure.exec("a😀b");
+	assert.sameValue(um.indices[0][0], 1);
+	assert.sameValue(um.indices[0][1], 4);
+	assert.sameValue(um.indices.groups.emoji[0], 1);
+	assert.sameValue(um.indices.groups.emoji[1], 3);
+	assert.sameValue(um.indices[2][0], 3);
+	assert.sameValue(um.indices[2][1], 4);
+
+	// Without /d flag, indices is undefined
+	assert.sameValue(/a/.exec("a").indices, undefined);
+	assert.sameValue(/a/.hasIndices, false);
+	`
+	testScriptWithTestLib(SCRIPT, _undefined, t)
+}

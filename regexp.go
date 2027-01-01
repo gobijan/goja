@@ -25,7 +25,7 @@ type regexp2Wrapper struct {
 type regexpPattern struct {
 	src string
 
-	global, ignoreCase, multiline, dotAll, sticky, unicode bool
+	hasIndices, global, ignoreCase, multiline, dotAll, sticky, unicode bool
 
 	regexp2Wrapper *regexp2Wrapper
 }
@@ -74,6 +74,7 @@ func (p *regexpPattern) findAllSubmatchIndex(s String, start int, limit int, sti
 func (p *regexpPattern) clone() *regexpPattern {
 	ret := &regexpPattern{
 		src:        p.src,
+		hasIndices: p.hasIndices,
 		global:     p.global,
 		ignoreCase: p.ignoreCase,
 		multiline:  p.multiline,
@@ -423,25 +424,43 @@ func createRegexpGroupsMap(result regexpResult) (groups map[unistring.String]int
 }
 
 func (r *regexpObject) execResultToArray(target String, result regexpResult) Value {
+	rt := r.val.runtime
 	captureCount := len(result.indexes) >> 1
 	valueArray := make([]Value, captureCount)
 	matchIndex := result.indexes[0]
 	valueArray[0] = target.Substring(result.indexes[0], result.indexes[1])
+	var indicesArray []Value
+	if r.pattern.hasIndices {
+		indicesArray = make([]Value, captureCount)
+		indicesArray[0] = rt.newArrayValues([]Value{
+			intToValue(int64(result.indexes[0])),
+			intToValue(int64(result.indexes[1])),
+		})
+	}
 	lowerBound := 0
 	for index := 1; index < captureCount; index++ {
 		offset := index << 1
 		if result.indexes[offset] >= 0 && result.indexes[offset+1] >= lowerBound {
 			valueArray[index] = target.Substring(result.indexes[offset], result.indexes[offset+1])
+			if indicesArray != nil {
+				indicesArray[index] = rt.newArrayValues([]Value{
+					intToValue(int64(result.indexes[offset])),
+					intToValue(int64(result.indexes[offset+1])),
+				})
+			}
 			lowerBound = result.indexes[offset]
 		} else {
 			valueArray[index] = _undefined
+			if indicesArray != nil {
+				indicesArray[index] = _undefined
+			}
 		}
 	}
-	match := r.val.runtime.newArrayValues(valueArray)
+	match := rt.newArrayValues(valueArray)
 	match.self.setOwnStr("index", intToValue(int64(matchIndex)), false)
 	match.self.setOwnStr("input", target, false)
 
-	groups := r.val.runtime.createRegexpGroupsObj(valueArray, result.groups)
+	groups := rt.createRegexpGroupsObj(valueArray, result.groups)
 
 	var groupsVal Value
 	if groups != nil {
@@ -455,6 +474,28 @@ func (r *regexpObject) execResultToArray(target String, result regexpResult) Val
 		Configurable: FLAG_TRUE,
 		Enumerable:   FLAG_TRUE,
 	}, false)
+
+	if indicesArray != nil {
+		indicesObj := rt.newArrayValues(indicesArray)
+		var indicesGroupsVal Value
+		if groups != nil {
+			indicesGroupsVal = rt.createRegexpGroupsObj(indicesArray, result.groups)
+		} else {
+			indicesGroupsVal = _undefined
+		}
+		indicesObj.self.defineOwnPropertyStr("groups", PropertyDescriptor{
+			Value:        indicesGroupsVal,
+			Writable:     FLAG_TRUE,
+			Configurable: FLAG_TRUE,
+			Enumerable:   FLAG_TRUE,
+		}, false)
+		match.self.defineOwnPropertyStr("indices", PropertyDescriptor{
+			Value:        indicesObj,
+			Writable:     FLAG_TRUE,
+			Configurable: FLAG_TRUE,
+			Enumerable:   FLAG_TRUE,
+		}, false)
+	}
 
 	return match
 }
