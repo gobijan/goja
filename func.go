@@ -1051,17 +1051,22 @@ func (g *generator) enterNextFinallyFrame() (canContinue bool) {
 			vm.throw(ex)
 			return true
 		}
-		if tf.finallyPos >= 0 {
+		if tf.finallyPos >= 0 || tf.returnPos >= 0 {
 			vm.sp = int(tf.sp)
 			vm.stash = tf.stash
 			vm.privEnv = tf.privEnv
-			vm.pc = int(tf.finallyPos)
+			if tf.finallyPos >= 0 {
+				vm.pc = int(tf.finallyPos)
+			} else {
+				vm.pc = int(tf.returnPos)
+			}
 			// Use -1 rather than tryPanicMarker so that handleThrow() treats this as a regular
 			// frame with no handler: it will pop the frame and continue unwinding through any
 			// enclosing finally blocks. If this state ever needs to be distinguished from an
 			// ordinary no-handler frame, this should become a dedicated marker instead.
 			tf.catchPos = -1
 			tf.finallyPos = -1
+			tf.returnPos = -1
 			tf.finallyRet = -2 // -1 would cause it to continue after leaveFinally
 			return true
 		}

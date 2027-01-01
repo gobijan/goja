@@ -3141,7 +3141,10 @@ func (r *Runtime) createAsyncFromSyncIterator(syncIter *iteratorRecord) *iterato
 	ret := func(call FunctionCall) Value {
 		pcap := r.newPromiseCapability(r.getPromise())
 		pcap.try(func() {
-			method := toMethod(syncIter.iterator.self.getStr("return", nil))
+			var method func(FunctionCall) Value
+			if syncIter.iterator != nil {
+				method = toMethod(syncIter.iterator.self.getStr("return", nil))
+			}
 			if method == nil {
 				var arg Value = _undefined
 				if len(call.Arguments) > 0 {
@@ -3167,9 +3170,14 @@ func (r *Runtime) createAsyncFromSyncIterator(syncIter *iteratorRecord) *iterato
 	thr := func(call FunctionCall) Value {
 		pcap := r.newPromiseCapability(r.getPromise())
 		pcap.try(func() {
-			method := toMethod(syncIter.iterator.self.getStr("throw", nil))
+			var method func(FunctionCall) Value
+			if syncIter.iterator != nil {
+				method = toMethod(syncIter.iterator.self.getStr("throw", nil))
+			}
 			if method == nil {
-				syncIter.returnIter()
+				if syncIter.iterator != nil {
+					syncIter.returnIter()
+				}
 				panic(r.NewTypeError("The iterator does not provide a 'throw' method"))
 			}
 			var res Value

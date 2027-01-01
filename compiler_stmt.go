@@ -502,9 +502,16 @@ func (c *compiler) compileLabeledForInOfStatement(into ast.ForInto, source ast.E
 	}
 	c.emit(jump(start - len(c.p.code)))
 	if async {
-		c.p.code[tryPos] = try{catchOffset: int32(len(c.p.code) - tryPos)}
+		catchPos := len(c.p.code)
 		// catch: close the iterator, ignoring any errors, then rethrow the original exception
 		c.emit(try{catchOffset: 5}, asyncIterClose(2), pop, leaveTry{}, jump(2), pop, enumPop, throw)
+		// return: close the iterator on abrupt generator return(), propagating any errors
+		returnPos := len(c.p.code)
+		c.emit(asyncIterClose(2), checkObjectP, enumPop, leaveFinally{})
+		c.p.code[tryPos] = try{
+			catchOffset:  int32(catchPos - tryPos),
+			returnOffset: int32(returnPos - tryPos),
+		}
 		c.p.code[next] = asyncIterStep(len(c.p.code) - next)
 	} else if iter {
 		c.p.code[next] = iterNext(len(c.p.code) - next)

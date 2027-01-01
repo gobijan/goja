@@ -34,6 +34,7 @@ type asyncGeneratorObject struct {
 	delegated *iteratorRecord
 	state     asyncGenState
 	expectRes bool
+	draining  bool
 	queue     []*asyncGenRequest
 }
 
@@ -51,6 +52,14 @@ func (g *asyncGeneratorObject) init(vmCall func(*vm, int), nArgs int) {
 		panic(ex)
 	}
 	g.state = asyncGenSuspendedStart
+}
+
+func (g *asyncGeneratorObject) abort() {
+	g.state = asyncGenCompleted
+	g.delegated = nil
+	g.queue = nil
+	g.gen.ctx = execCtx{}
+	g.draining = false
 }
 
 func (r *Runtime) builtin_asyncgenproto_next(call FunctionCall) Value {
@@ -91,21 +100,30 @@ func (r *Runtime) asyncGeneratorEnqueue(thisVal Value, kind asyncGenReqKind, arg
 	return cap.promise
 }
 
-func (g *asyncGeneratorObject) completeResolve(val Value, done bool) {
-	r := g.val.runtime
+func (g *asyncGeneratorObject) shiftRequest() *asyncGenRequest {
 	req := g.queue[0]
 	g.queue[0] = nil
 	g.queue = g.queue[1:]
-	req.cap.resolve(r.createIterResultObject(nilSafe(val), done))
-	g.resumeNext()
+	if len(g.queue) == 0 {
+		g.queue = nil
+	}
+	return req
 }
 
-func (g *asyncGeneratorObject) completeReject(reason Value) {
-	req := g.queue[0]
-	g.queue[0] = nil
-	g.queue = g.queue[1:]
+func (g *asyncGeneratorObject) resolveHead(val Value, done bool, nextState asyncGenState) {
+	r := g.val.runtime
+	req := g.shiftRequest()
+	resObj := r.createIterResultObject(nilSafe(val), done)
+	// Keep state as executing during cap.resolve so any re-entrant call from an
+	// Object.prototype.then getter only enqueues instead of re-entering the body.
+	req.cap.resolve(resObj)
+	g.state = nextState
+}
+
+func (g *asyncGeneratorObject) rejectHead(reason Value, nextState asyncGenState) {
+	req := g.shiftRequest()
 	req.cap.reject(nilSafe(reason))
-	g.resumeNext()
+	g.state = nextState
 }
 
 func (g *asyncGeneratorObject) awaitReturn(val Value) {
@@ -115,33 +133,47 @@ func (g *asyncGeneratorObject) awaitReturn(val Value) {
 	if ex := r.vm.try(func() {
 		promise = r.promiseResolve(r.getPromise(), val)
 	}); ex != nil {
-		g.state = asyncGenCompleted
-		g.completeReject(ex.val)
+		g.rejectHead(ex.val, asyncGenCompleted)
+		g.resumeNext()
 		return
 	}
 	promise.self.(*Promise).addReactions(
 		&promiseReaction{
 			typ: promiseReactionFulfill,
 			handler: &jobCallback{callback: func(call FunctionCall) Value {
-				g.state = asyncGenCompleted
-				g.completeResolve(call.Argument(0), true)
+				g.resolveHead(call.Argument(0), true, asyncGenCompleted)
+				g.resumeNext()
 				return _undefined
 			}},
 		},
 		&promiseReaction{
 			typ: promiseReactionReject,
 			handler: &jobCallback{callback: func(call FunctionCall) Value {
-				g.state = asyncGenCompleted
-				g.completeReject(call.Argument(0))
+				g.rejectHead(call.Argument(0), asyncGenCompleted)
+				g.resumeNext()
 				return _undefined
 			}},
 		},
 	)
 }
 
+// resumeNext drains queued requests iteratively (no Go recursion across queued requests).
 func (g *asyncGeneratorObject) resumeNext() {
+	if g.draining {
+		return
+	}
+	g.draining = true
+	completed := false
+	defer func() {
+		g.draining = false
+		if !completed {
+			g.abort()
+		}
+	}()
+
 	for len(g.queue) > 0 {
 		if g.state == asyncGenExecuting || g.state == asyncGenAwaitingReturn {
+			completed = true
 			return
 		}
 		req := g.queue[0]
@@ -151,27 +183,32 @@ func (g *asyncGeneratorObject) resumeNext() {
 			case asyncGenReturn:
 				g.state = asyncGenCompleted
 				g.awaitReturn(req.arg)
-				return
+				if g.state == asyncGenAwaitingReturn {
+					completed = true
+					return
+				}
 			case asyncGenThrow:
-				g.state = asyncGenCompleted
-				g.completeReject(req.arg)
-				return
+				g.state = asyncGenExecuting
+				g.rejectHead(req.arg, asyncGenCompleted)
 			case asyncGenNext:
 				g.state = asyncGenExecuting
-				g.runBody(g.gen.next(nil))
-				return
+				res, resType, ex := g.gen.next(nil)
+				g.runBodyLoop(res, resType, ex)
 			}
 		case asyncGenCompleted:
 			switch req.kind {
 			case asyncGenNext:
-				g.completeResolve(_undefined, true)
-				return
+				g.state = asyncGenExecuting
+				g.resolveHead(_undefined, true, asyncGenCompleted)
 			case asyncGenThrow:
-				g.completeReject(req.arg)
-				return
+				g.state = asyncGenExecuting
+				g.rejectHead(req.arg, asyncGenCompleted)
 			case asyncGenReturn:
 				g.awaitReturn(req.arg)
-				return
+				if g.state == asyncGenAwaitingReturn {
+					completed = true
+					return
+				}
 			}
 		case asyncGenSuspendedYield:
 			g.state = asyncGenExecuting
@@ -179,26 +216,33 @@ func (g *asyncGeneratorObject) resumeNext() {
 				// AsyncGeneratorUnwrapYieldResumption: await return value before
 				// resuming yield* return handling or entering finally blocks.
 				g.awaitThenReturnBody(req.arg)
-				return
-			}
-			if g.delegated != nil {
-				g.stepDelegated(req.kind, req.arg)
-				return
-			}
-			switch req.kind {
-			case asyncGenNext:
-				v := req.arg
-				if !g.expectRes {
-					v = nil
+				if g.state == asyncGenExecuting {
+					completed = true
+					return
 				}
-				g.runBody(g.gen.next(v))
-				return
-			case asyncGenThrow:
-				g.runBody(g.gen.nextThrow(req.arg))
-				return
+			} else if g.delegated != nil {
+				g.stepDelegated(req.kind, req.arg)
+				if g.state == asyncGenExecuting {
+					completed = true
+					return
+				}
+			} else {
+				switch req.kind {
+				case asyncGenNext:
+					v := req.arg
+					if !g.expectRes {
+						v = nil
+					}
+					res, resType, ex := g.gen.next(v)
+					g.runBodyLoop(res, resType, ex)
+				case asyncGenThrow:
+					res, resType, ex := g.gen.nextThrow(req.arg)
+					g.runBodyLoop(res, resType, ex)
+				}
 			}
 		}
 	}
+	completed = true
 }
 
 func (g *asyncGeneratorObject) awaitThenReturnBody(val Value) {
@@ -210,7 +254,8 @@ func (g *asyncGeneratorObject) awaitThenReturnBody(val Value) {
 		if g.delegated != nil {
 			g.stepDelegated(asyncGenThrow, ex.val)
 		} else {
-			g.runBody(g.gen.nextThrow(ex.val))
+			res, resType, gex := g.gen.nextThrow(ex.val)
+			g.runBodyLoop(res, resType, gex)
 		}
 		return
 	}
@@ -218,22 +263,39 @@ func (g *asyncGeneratorObject) awaitThenReturnBody(val Value) {
 		&promiseReaction{
 			typ: promiseReactionFulfill,
 			handler: &jobCallback{callback: func(call FunctionCall) Value {
+				ok := false
+				defer func() {
+					if !ok {
+						g.abort()
+					}
+				}()
 				if g.delegated != nil {
 					g.stepDelegated(asyncGenReturn, call.Argument(0))
 				} else {
 					g.returnBody(call.Argument(0))
 				}
+				ok = true
+				g.resumeNext()
 				return _undefined
 			}},
 		},
 		&promiseReaction{
 			typ: promiseReactionReject,
 			handler: &jobCallback{callback: func(call FunctionCall) Value {
+				ok := false
+				defer func() {
+					if !ok {
+						g.abort()
+					}
+				}()
 				if g.delegated != nil {
 					g.stepDelegated(asyncGenThrow, call.Argument(0))
 				} else {
-					g.runBody(g.gen.nextThrow(call.Argument(0)))
+					res, resType, gex := g.gen.nextThrow(call.Argument(0))
+					g.runBodyLoop(res, resType, gex)
 				}
+				ok = true
+				g.resumeNext()
 				return _undefined
 			}},
 		},
@@ -243,136 +305,168 @@ func (g *asyncGeneratorObject) awaitThenReturnBody(val Value) {
 func (g *asyncGeneratorObject) returnBody(v Value) {
 	g.gen.returning = v
 	ctx := g.gen.enterNext()
-	defer g.gen.leaveNext(ctx)
-	canContinue := g.gen.enterNextFinallyFrame()
-	if !canContinue {
-		vm := g.gen.vm
-		ex := vm.restoreStacks(g.gen.iterStackLen, g.gen.refStackLen)
-		vm.sp = vm.sb - 1
-		if ex != nil {
-			g.state = asyncGenCompleted
-			g.completeReject(ex.val)
+	canContinue := false
+	var res Value
+	var resType resultType
+	var ex *Exception
+	func() {
+		defer g.gen.leaveNext(ctx)
+		canContinue = g.gen.enterNextFinallyFrame()
+		if !canContinue {
+			vm := g.gen.vm
+			ex = vm.restoreStacks(g.gen.iterStackLen, g.gen.refStackLen)
+			vm.sp = vm.sb - 1
 			return
 		}
-		g.state = asyncGenCompleted
-		g.completeResolve(v, true)
-		return
-	}
-	res, resType, ex := g.gen.step()
-	g.runBody(res, resType, ex)
-}
-
-func (g *asyncGeneratorObject) runBody(res Value, resType resultType, ex *Exception) {
-	r := g.val.runtime
-	if ex != nil {
-		g.delegated = nil
-		g.state = asyncGenCompleted
-		g.completeReject(ex.val)
-		return
-	}
-	switch resType {
-	case resultNormal:
-		g.delegated = nil
-		g.state = asyncGenCompleted
-		g.completeResolve(res, true)
-	case resultAwait:
-		g.awaitInBody(res)
-	case resultYield:
-		g.expectRes = false
-		g.asyncYield(res, false)
-	case resultYieldRes:
-		g.expectRes = true
-		g.asyncYield(res, false)
-	case resultYieldDelegate:
-		g.expectRes = false
-		g.startDelegation(res)
-	case resultYieldDelegateRes:
-		g.expectRes = true
-		g.startDelegation(res)
-	default:
-		g.state = asyncGenCompleted
-		g.completeReject(r.NewTypeError("Runtime bug: unexpected async generator result type: %v", resType))
-	}
-}
-
-func (g *asyncGeneratorObject) awaitInBody(val Value) {
-	r := g.val.runtime
-	var promise *Object
-	if ex := r.vm.try(func() {
-		promise = r.promiseResolve(r.getPromise(), val)
-	}); ex != nil {
-		g.runBody(g.gen.nextThrow(ex.val))
-		return
-	}
-	promise.self.(*Promise).addReactions(
-		&promiseReaction{
-			typ: promiseReactionFulfill,
-			handler: &jobCallback{callback: func(call FunctionCall) Value {
-				g.runBody(g.gen.next(call.Argument(0)))
-				return _undefined
-			}},
-		},
-		&promiseReaction{
-			typ: promiseReactionReject,
-			handler: &jobCallback{callback: func(call FunctionCall) Value {
-				g.runBody(g.gen.nextThrow(call.Argument(0)))
-				return _undefined
-			}},
-		},
-	)
-}
-
-func (g *asyncGeneratorObject) asyncYield(val Value, inDelegation bool) {
-	r := g.val.runtime
-	var promise *Object
-	if ex := r.vm.try(func() {
-		promise = r.promiseResolve(r.getPromise(), val)
-	}); ex != nil {
-		if inDelegation {
-			g.stepDelegated(asyncGenThrow, ex.val)
-		} else {
-			g.runBody(g.gen.nextThrow(ex.val))
+		res, resType, ex = g.gen.step()
+	}()
+	if !canContinue {
+		if ex != nil {
+			g.rejectHead(ex.val, asyncGenCompleted)
+			return
 		}
+		g.resolveHead(v, true, asyncGenCompleted)
 		return
 	}
-	promise.self.(*Promise).addReactions(
-		&promiseReaction{
-			typ: promiseReactionFulfill,
-			handler: &jobCallback{callback: func(call FunctionCall) Value {
-				g.state = asyncGenSuspendedYield
-				g.completeResolve(call.Argument(0), false)
-				return _undefined
-			}},
-		},
-		&promiseReaction{
-			typ: promiseReactionReject,
-			handler: &jobCallback{callback: func(call FunctionCall) Value {
-				if inDelegation {
-					g.stepDelegated(asyncGenThrow, call.Argument(0))
-				} else {
-					g.runBody(g.gen.nextThrow(call.Argument(0)))
-				}
-				return _undefined
-			}},
-		},
-	)
+	g.runBodyLoop(res, resType, ex)
 }
 
-func (g *asyncGeneratorObject) startDelegation(v Value) {
+// runBodyLoop drives synchronous generator steps iteratively so repeated
+// synchronous throws (e.g. `for (;;) { try { yield* null } catch {} }`)
+// never grow the Go call stack.
+func (g *asyncGeneratorObject) runBodyLoop(res Value, resType resultType, ex *Exception) {
 	r := g.val.runtime
-	var iter *iteratorRecord
-	if ex := r.vm.try(func() {
-		iter = r.getAsyncIterator(v)
-	}); ex != nil {
-		g.delegated = nil
-		g.runBody(g.gen.nextThrow(ex.val))
-		return
+	for {
+		if ex != nil {
+			g.delegated = nil
+			g.rejectHead(ex.val, asyncGenCompleted)
+			return
+		}
+		switch resType {
+		case resultNormal:
+			g.delegated = nil
+			g.resolveHead(res, true, asyncGenCompleted)
+			return
+		case resultAwait:
+			var promise *Object
+			if pEx := r.vm.try(func() {
+				promise = r.promiseResolve(r.getPromise(), res)
+			}); pEx != nil {
+				res, resType, ex = g.gen.nextThrow(pEx.val)
+				continue
+			}
+			promise.self.(*Promise).addReactions(
+				&promiseReaction{
+					typ: promiseReactionFulfill,
+					handler: &jobCallback{callback: func(call FunctionCall) Value {
+						ok := false
+						defer func() {
+							if !ok {
+								g.abort()
+							}
+						}()
+						rRes, rType, rEx := g.gen.next(call.Argument(0))
+						g.runBodyLoop(rRes, rType, rEx)
+						ok = true
+						g.resumeNext()
+						return _undefined
+					}},
+				},
+				&promiseReaction{
+					typ: promiseReactionReject,
+					handler: &jobCallback{callback: func(call FunctionCall) Value {
+						ok := false
+						defer func() {
+							if !ok {
+								g.abort()
+							}
+						}()
+						rRes, rType, rEx := g.gen.nextThrow(call.Argument(0))
+						g.runBodyLoop(rRes, rType, rEx)
+						ok = true
+						g.resumeNext()
+						return _undefined
+					}},
+				},
+			)
+			return
+		case resultYield, resultYieldRes:
+			g.expectRes = (resType == resultYieldRes)
+			var promise *Object
+			if pEx := r.vm.try(func() {
+				promise = r.promiseResolve(r.getPromise(), res)
+			}); pEx != nil {
+				res, resType, ex = g.gen.nextThrow(pEx.val)
+				continue
+			}
+			promise.self.(*Promise).addReactions(
+				&promiseReaction{
+					typ: promiseReactionFulfill,
+					handler: &jobCallback{callback: func(call FunctionCall) Value {
+						ok := false
+						defer func() {
+							if !ok {
+								g.abort()
+							}
+						}()
+						g.resolveHead(call.Argument(0), false, asyncGenSuspendedYield)
+						ok = true
+						g.resumeNext()
+						return _undefined
+					}},
+				},
+				&promiseReaction{
+					typ: promiseReactionReject,
+					handler: &jobCallback{callback: func(call FunctionCall) Value {
+						ok := false
+						defer func() {
+							if !ok {
+								g.abort()
+							}
+						}()
+						rRes, rType, rEx := g.gen.nextThrow(call.Argument(0))
+						g.runBodyLoop(rRes, rType, rEx)
+						ok = true
+						g.resumeNext()
+						return _undefined
+					}},
+				},
+			)
+			return
+		case resultYieldDelegate, resultYieldDelegateRes:
+			g.expectRes = (resType == resultYieldDelegateRes)
+			var iter *iteratorRecord
+			if iEx := r.vm.try(func() {
+				iter = r.getAsyncIterator(res)
+			}); iEx != nil {
+				g.delegated = nil
+				res, resType, ex = g.gen.nextThrow(iEx.val)
+				continue
+			}
+			g.delegated = iter
+			if throwVal := g.stepDelegatedSync(asyncGenNext, _undefined); throwVal != nil {
+				res, resType, ex = g.gen.nextThrow(throwVal)
+				continue
+			}
+			return
+		default:
+			g.rejectHead(r.NewTypeError("Runtime bug: unexpected async generator result type: %v", resType), asyncGenCompleted)
+			return
+		}
 	}
-	g.delegated = iter
-	g.stepDelegated(asyncGenNext, _undefined)
 }
 
 func (g *asyncGeneratorObject) stepDelegated(kind asyncGenReqKind, arg Value) {
+	if throwVal := g.stepDelegatedSync(kind, arg); throwVal != nil {
+		res, resType, ex := g.gen.nextThrow(throwVal)
+		g.runBodyLoop(res, resType, ex)
+	}
+}
+
+// stepDelegatedSync invokes the delegated iterator step. If an immediate synchronous
+// exception occurs, it clears g.delegated and returns the thrown JS value so callers
+// inside runBodyLoop can feed it back iteratively without Go stack recursion.
+func (g *asyncGeneratorObject) stepDelegatedSync(kind asyncGenReqKind, arg Value) Value {
 	r := g.val.runtime
 	d := g.delegated
 	var rawRes Value
@@ -406,54 +500,70 @@ func (g *asyncGeneratorObject) stepDelegated(kind asyncGenReqKind, arg Value) {
 	})
 	if ex != nil {
 		g.delegated = nil
-		g.runBody(g.gen.nextThrow(ex.val))
-		return
+		return ex.val
 	}
 
 	if noThrowMethod {
 		g.delegated = nil
 		g.asyncCloseDelegated(d, func(closeErr Value) {
-			if closeErr != nil {
-				g.runBody(g.gen.nextThrow(closeErr))
-				return
+			ok := false
+			defer func() {
+				if !ok {
+					g.abort()
+				}
+			}()
+			var errVal Value = closeErr
+			if errVal == nil {
+				errVal = r.NewTypeError("The iterator does not provide a 'throw' method")
 			}
-			g.runBody(g.gen.nextThrow(r.NewTypeError("The iterator does not provide a 'throw' method")))
+			res, resType, gex := g.gen.nextThrow(errVal)
+			g.runBodyLoop(res, resType, gex)
+			ok = true
+			g.resumeNext()
 		})
-		return
+		return nil
 	}
 
 	if noReturnMethod {
 		g.delegated = nil
 		g.awaitThenReturnBody(arg)
-		return
+		return nil
 	}
 
 	var promise *Object
-	if ex := r.vm.try(func() {
+	if pEx := r.vm.try(func() {
 		promise = r.promiseResolve(r.getPromise(), rawRes)
-	}); ex != nil {
+	}); pEx != nil {
 		g.delegated = nil
-		g.runBody(g.gen.nextThrow(ex.val))
-		return
+		return pEx.val
 	}
 
 	promise.self.(*Promise).addReactions(
 		&promiseReaction{
 			typ: promiseReactionFulfill,
 			handler: &jobCallback{callback: func(call FunctionCall) Value {
+				ok := false
+				defer func() {
+					if !ok {
+						g.abort()
+					}
+				}()
 				innerRes := call.Argument(0)
 				var done bool
 				var val Value
-				if ex := r.vm.try(func() {
-					obj, ok := innerRes.(*Object)
-					if !ok {
+				if rEx := r.vm.try(func() {
+					obj, isObj := innerRes.(*Object)
+					if !isObj {
 						panic(r.NewTypeError("Iterator result %s is not an object", innerRes))
 					}
 					done = iteratorComplete(obj)
 					val = iteratorValue(obj)
-				}); ex != nil {
+				}); rEx != nil {
 					g.delegated = nil
-					g.runBody(g.gen.nextThrow(ex.val))
+					res, resType, gex := g.gen.nextThrow(rEx.val)
+					g.runBodyLoop(res, resType, gex)
+					ok = true
+					g.resumeNext()
 					return _undefined
 				}
 				if done {
@@ -464,25 +574,39 @@ func (g *asyncGeneratorObject) stepDelegated(kind asyncGenReqKind, arg Value) {
 						if !g.expectRes {
 							val = nil
 						}
-						g.runBody(g.gen.next(val))
+						res, resType, gex := g.gen.next(val)
+						g.runBodyLoop(res, resType, gex)
 					}
+					ok = true
+					g.resumeNext()
 					return _undefined
 				}
 				// Not done: AsyncGeneratorYield(val) without unwrapping promises from manual async iterators
-				g.state = asyncGenSuspendedYield
-				g.completeResolve(val, false)
+				g.resolveHead(val, false, asyncGenSuspendedYield)
+				ok = true
+				g.resumeNext()
 				return _undefined
 			}},
 		},
 		&promiseReaction{
 			typ: promiseReactionReject,
 			handler: &jobCallback{callback: func(call FunctionCall) Value {
+				ok := false
+				defer func() {
+					if !ok {
+						g.abort()
+					}
+				}()
 				g.delegated = nil
-				g.runBody(g.gen.nextThrow(call.Argument(0)))
+				res, resType, gex := g.gen.nextThrow(call.Argument(0))
+				g.runBodyLoop(res, resType, gex)
+				ok = true
+				g.resumeNext()
 				return _undefined
 			}},
 		},
 	)
+	return nil
 }
 
 func (g *asyncGeneratorObject) asyncCloseDelegated(d *iteratorRecord, done func(closeErr Value)) {

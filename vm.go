@@ -67,7 +67,7 @@ type tryFrame struct {
 	stash   *stash
 	privEnv *privateEnv
 
-	catchPos, finallyPos, finallyRet int32
+	catchPos, finallyPos, returnPos, finallyRet int32
 }
 
 type execCtx struct {
@@ -984,6 +984,7 @@ func (vm *vm) pushTryFrame(catchPos, finallyPos int32) {
 		privEnv:      vm.privEnv,
 		catchPos:     catchPos,
 		finallyPos:   finallyPos,
+		returnPos:    -1,
 		finallyRet:   -1,
 	})
 }
@@ -4580,6 +4581,8 @@ func getHomeObject(v Value) *Object {
 			return fn.homeObject
 		case *generatorMethodFuncObject:
 			return fn.homeObject
+		case *asyncGeneratorMethodFuncObject:
+			return fn.homeObject
 		case *asyncMethodFuncObject:
 			return fn.homeObject
 		case *classFuncObject:
@@ -5278,6 +5281,7 @@ func (_op_in) exec(vm *vm) {
 type try struct {
 	catchOffset   int32
 	finallyOffset int32
+	returnOffset  int32
 }
 
 func (t try) exec(vm *vm) {
@@ -5293,6 +5297,9 @@ func (t try) exec(vm *vm) {
 		finallyPos = -1
 	}
 	vm.pushTryFrame(catchPos, finallyPos)
+	if t.returnOffset > 0 {
+		vm.tryStack[len(vm.tryStack)-1].returnPos = int32(vm.pc) + t.returnOffset
+	}
 	vm.pc++
 }
 
