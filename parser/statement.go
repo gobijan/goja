@@ -227,19 +227,19 @@ func (self *_parser) parseFunctionWithOptionalName(declaration, async, allowAnon
 		self.next()
 	}
 
+	savedInAsync := self.scope.inAsync
+	savedAllowAwait := self.scope.allowAwait
+	savedAllowYield := self.scope.allowYield
+	defer func() {
+		self.scope.inAsync = savedInAsync
+		self.scope.allowAwait = savedAllowAwait
+		self.scope.allowYield = savedAllowYield
+	}()
+
 	if !declaration {
-		if async != self.scope.allowAwait {
-			self.scope.allowAwait = async
-			defer func() {
-				self.scope.allowAwait = !async
-			}()
-		}
-		if node.Generator != self.scope.allowYield {
-			self.scope.allowYield = node.Generator
-			defer func() {
-				self.scope.allowYield = !node.Generator
-			}()
-		}
+		self.scope.inAsync = false
+		self.scope.allowAwait = async
+		self.scope.allowYield = node.Generator
 	}
 
 	self.tokenToBindingId()
@@ -253,18 +253,9 @@ func (self *_parser) parseFunctionWithOptionalName(declaration, async, allowAnon
 	node.Name = name
 
 	if declaration {
-		if async != self.scope.allowAwait {
-			self.scope.allowAwait = async
-			defer func() {
-				self.scope.allowAwait = !async
-			}()
-		}
-		if node.Generator != self.scope.allowYield {
-			self.scope.allowYield = node.Generator
-			defer func() {
-				self.scope.allowYield = !node.Generator
-			}()
-		}
+		self.scope.inAsync = false
+		self.scope.allowAwait = async
+		self.scope.allowYield = node.Generator
 	}
 
 	node.ParameterList = self.parseFunctionParameterList()
@@ -691,6 +682,9 @@ func (self *_parser) parseForOrForInStatement() ast.Statement {
 	idx := self.expect(token.FOR)
 	forAwait := self.token == token.AWAIT && self.scope.inAsync
 	if forAwait {
+		if self.opts.isModule && !self.scope.inFunction {
+			self.hasTLA = true
+		}
 		self.next()
 	}
 	self.expect(token.LEFT_PARENTHESIS)
@@ -969,6 +963,7 @@ func (self *_parser) parseProgram() *ast.Program {
 		DeclarationList: self.scope.declarationList,
 		File:            self.file,
 		IsModule:        self.opts.isModule,
+		HasTLA:          self.hasTLA,
 	}
 	self.file.SetSourceMap(self.parseSourceMap())
 	return prg

@@ -12,7 +12,11 @@ func (self *_parser) parseModuleItems() (body []ast.Statement) {
 		self.scope.allowLet = true
 		switch self.token {
 		case token.IMPORT:
-			body = append(body, self.parseImportDeclaration())
+			if tok := self.peek(); tok != token.LEFT_PARENTHESIS && tok != token.PERIOD {
+				body = append(body, self.parseImportDeclaration())
+				continue
+			}
+			body = append(body, self.parseStatement())
 		case token.EXPORT:
 			body = append(body, self.parseExportDeclaration())
 		default:
@@ -116,9 +120,10 @@ func (self *_parser) parseImportDeclaration() ast.Statement {
 		Import: importIdx,
 	}
 
-	// import "module-specifier";
+	// import "module-specifier" [with { ... }];
 	if self.token == token.STRING {
 		node.From = self.parseModuleSpecifier()
+		node.Attributes = self.parseWithClause()
 		self.semicolon()
 		node.End = self.prevTokenEnd
 		return node
@@ -159,6 +164,7 @@ func (self *_parser) parseImportDeclaration() ast.Statement {
 	if hasClause {
 		self.expectContextualKeyword("from")
 		node.From = self.parseModuleSpecifier()
+		node.Attributes = self.parseWithClause()
 	}
 
 	self.semicolon()
@@ -221,17 +227,19 @@ func (self *_parser) parseExportDeclaration() ast.Statement {
 		}
 		self.expectContextualKeyword("from")
 		node.From = self.parseModuleSpecifier()
+		node.Attributes = self.parseWithClause()
 		self.semicolon()
 		node.End = self.prevTokenEnd
 		return node
 
 	case token.LEFT_BRACE:
 		// export { ... };
-		// export { ... } from "mod";
+		// export { ... } from "mod" [with { ... }];
 		node.NamedExports = self.parseNamedExports()
 		if self.isContextualKeyword("from") {
 			self.next()
 			node.From = self.parseModuleSpecifier()
+			node.Attributes = self.parseWithClause()
 		} else {
 			// Without 'from', each LocalName must be a valid IdentifierReference (not string, not reserved word)
 			for _, spec := range node.NamedExports {
@@ -354,4 +362,113 @@ func (self *_parser) parseNamedExports() []*ast.ExportSpecifier {
 	}
 	self.expect(token.RIGHT_BRACE)
 	return specs
+}
+
+func (self *_parser) parseWithClause() []*ast.ImportAttribute {
+	// WithClause : [no LineTerminator here] with { AttributesList? }
+	if self.implicitSemicolon || self.token != token.WITH {
+		return nil
+	}
+	self.next() // consume 'with'
+	self.expect(token.LEFT_BRACE)
+	var attrs []*ast.ImportAttribute
+	seen := make(map[unistring.String]struct{})
+	for self.token != token.RIGHT_BRACE && self.token != token.EOF {
+		idx := self.idx
+		var key unistring.String
+		isStr := false
+		if self.token == token.STRING {
+			key = self.parsedLiteral
+			if self.sloppyLiteral {
+				self.error(idx, "Octal escape sequences are not allowed in strict mode.")
+			}
+			isStr = true
+			self.next()
+		} else if token.IsId(self.token) {
+			key = self.parsedLiteral
+			if key == "" {
+				key = unistring.String(self.literal)
+			}
+			self.next()
+		} else {
+			self.errorUnexpectedToken(self.token)
+			break
+		}
+		if _, dup := seen[key]; dup {
+			self.error(idx, "Duplicate import attribute key '%s'", key)
+		}
+		seen[key] = struct{}{}
+		self.expect(token.COLON)
+		val := self.parseModuleSpecifier()
+		attrs = append(attrs, &ast.ImportAttribute{
+			Key:      key,
+			KeyIdx:   idx,
+			KeyIsStr: isStr,
+			Value:    val,
+		})
+		if self.token == token.COMMA {
+			self.next()
+		} else {
+			break
+		}
+	}
+	self.expect(token.RIGHT_BRACE)
+	return attrs
+}
+
+func (self *_parser) parseImportMeta() ast.Expression {
+	idx := self.expect(token.IMPORT)
+	self.expect(token.PERIOD)
+	if self.token != token.IDENTIFIER || self.literal != "meta" {
+		self.errorUnexpectedToken(self.token)
+		return &ast.BadExpression{From: idx, To: self.idx}
+	}
+	prop := self.parseIdentifier()
+	if !self.opts.isModule {
+		self.error(idx, "Cannot use 'import.meta' outside a module")
+	}
+	return &ast.MetaProperty{
+		Meta: &ast.Identifier{
+			Name: "import",
+			Idx:  idx,
+		},
+		Property: prop,
+		Idx:      idx,
+	}
+}
+
+func (self *_parser) parseImportCall() ast.Expression {
+	self.enterNesting()
+	defer self.leaveNesting()
+	idx := self.expect(token.IMPORT)
+	self.expect(token.LEFT_PARENTHESIS)
+	allowIn := self.scope.allowIn
+	self.scope.allowIn = true
+	defer func() {
+		self.scope.allowIn = allowIn
+	}()
+	if self.token == token.RIGHT_PARENTHESIS || self.token == token.ELLIPSIS {
+		self.errorUnexpectedToken(self.token)
+	}
+	src := self.parseAssignmentExpression()
+	var opts ast.Expression
+	if self.token == token.COMMA {
+		self.next()
+		if self.token != token.RIGHT_PARENTHESIS {
+			if self.token == token.ELLIPSIS {
+				self.errorUnexpectedToken(self.token)
+			}
+			opts = self.parseAssignmentExpression()
+			if self.token == token.COMMA {
+				self.next()
+			}
+		}
+	}
+	rp := self.expect(token.RIGHT_PARENTHESIS)
+	return &ast.ImportCall{
+		Import:           idx,
+		Source:           src,
+		Options:          opts,
+		RightParenthesis: rp,
+	}
 }

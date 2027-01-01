@@ -546,3 +546,100 @@ func TestES6ModuleASTGoalMismatch(t *testing.T) {
 		t.Fatal("expected CompileModuleAST to reject script AST")
 	}
 }
+
+func TestES6ModuleImportMetaAndCustomizer(t *testing.T) {
+	vm := New()
+	vm.SetImportMetaCustomizer(func(moduleName string, meta *Object) {
+		_ = meta.Set("url", "file:///"+moduleName)
+	})
+
+	ns, err := vm.RunModuleString("app/main.js", `
+		export const url = import.meta.url;
+		export const same = import.meta === import.meta;
+		export const protoIsNull = Object.getPrototypeOf(import.meta) === null;
+	`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := ns.Get("url").String(); got != "file:///app/main.js" {
+		t.Fatalf("unexpected url: %q", got)
+	}
+	if !ns.Get("same").ToBoolean() || !ns.Get("protoIsNull").ToBoolean() {
+		t.Fatal("import.meta identity or prototype invariant failed")
+	}
+}
+
+func TestES6ModuleDynamicImportAndJSONAttributes(t *testing.T) {
+	vm := New()
+	cache := make(map[string]*ModuleProgram)
+	vm.SetModuleResolverWithAttributes(func(ref, spec string, attrs map[string]string) (*ModuleProgram, error) {
+		key := spec + "|" + attrs["type"]
+		if mp, ok := cache[key]; ok {
+			return mp, nil
+		}
+		var mp *ModuleProgram
+		var err error
+		if attrs["type"] == "json" {
+			mp, err = CompileJSONModule(spec, `{"answer": 42, "items": [1, 2, 3]}`)
+		} else {
+			mp, err = CompileModule(spec, `export const greeting = "hello";`)
+		}
+		if err != nil {
+			return nil, err
+		}
+		cache[key] = mp
+		return mp, nil
+	})
+
+	ns, err := vm.RunModuleString("main.js", `
+		import data from "./data.json" with { type: "json" };
+		const dyn = await import("./mod.js");
+		const dynJson = await import("./data.json", { with: { type: "json" } });
+		export const answer = data.answer;
+		export const sameJsonObj = data === dynJson.default;
+		export const greeting = dyn.greeting;
+	`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := ns.Get("answer").ToInteger(); got != 42 {
+		t.Fatalf("expected 42, got %d", got)
+	}
+	if !ns.Get("sameJsonObj").ToBoolean() {
+		t.Fatal("expected static and dynamic JSON module imports to share identity")
+	}
+	if got := ns.Get("greeting").String(); got != "hello" {
+		t.Fatalf("expected hello, got %q", got)
+	}
+}
+
+func TestES6ModuleTopLevelAwaitAndRunModuleAsync(t *testing.T) {
+	vm := New()
+	vm.SetModuleResolver(makeInMemoryResolver(t, map[string]string{
+		"./async_dep.js": `
+			const base = await Promise.resolve(20);
+			export const value = base + 1;
+		`,
+	}))
+
+	mp, err := CompileModule("entry.js", `
+		import { value } from "./async_dep.js";
+		const extra = await Promise.resolve(21);
+		export const total = value + extra;
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p, err := vm.RunModuleAsync(mp)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if p.State() != PromiseStateFulfilled {
+		t.Fatalf("expected fulfilled promise, got state=%v result=%v", p.State(), p.Result())
+	}
+	ns := p.Result().(*Object)
+	if got := ns.Get("total").ToInteger(); got != 42 {
+		t.Fatalf("expected total=42, got %d", got)
+	}
+}

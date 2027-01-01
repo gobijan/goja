@@ -115,7 +115,6 @@ var (
 
 	featuresBlackList = []string{
 		"async-iteration",
-		"top-level-await",
 		"resizable-arraybuffer",
 		"regexp-duplicate-named-groups",
 		"regexp-unicode-property-escapes",
@@ -125,8 +124,6 @@ var (
 		"tail-call-optimization",
 		"Temporal",
 		"import-assertions",
-		"dynamic-import",
-		"import.meta",
 		"Atomics",
 		"Atomics.waitAsync",
 		"Atomics.pause",
@@ -143,7 +140,6 @@ var (
 		"Array.fromAsync",
 
 		"source-phase-imports",
-		"import-attributes",
 		"import-defer",
 	}
 
@@ -634,10 +630,51 @@ func (ctx *tc39TestCtx) runTC39Script(name, src string, includes []string, vm *R
 		return
 	}
 
+	ctx.setupTC39ModuleResolver(vm, make(map[string]*ModuleProgram))
+
 	early = false
 	_, err = vm.RunProgram(p)
 
 	return
+}
+
+func (ctx *tc39TestCtx) setupTC39ModuleResolver(vm *Runtime, modCache map[string]*ModuleProgram) {
+	vm.SetModuleResolverWithAttributes(func(referencingModule, specifier string, attrs map[string]string) (*ModuleProgram, error) {
+		isJSON := false
+		for k, v := range attrs {
+			if k == "type" && v == "json" {
+				isJSON = true
+			} else {
+				return nil, &Exception{val: vm.NewTypeError("Unsupported import attribute %q: %q", k, v)}
+			}
+		}
+		dir := path.Dir(referencingModule)
+		resolved := path.Clean(path.Join(dir, specifier))
+		cacheKey := resolved
+		if isJSON {
+			cacheKey += "\x00json"
+		}
+		if cached, ok := modCache[cacheKey]; ok {
+			return cached, nil
+		}
+		fullPath := path.Join(ctx.base, resolved)
+		b, readErr := os.ReadFile(fullPath)
+		if readErr != nil {
+			return nil, &Exception{val: vm.newSyntaxError(fmt.Sprintf("Cannot find module '%s': %v", specifier, readErr))}
+		}
+		var dep *ModuleProgram
+		var compErr error
+		if isJSON {
+			dep, compErr = CompileJSONModule(resolved, string(b))
+		} else {
+			dep, compErr = CompileModule(resolved, string(b))
+		}
+		if compErr != nil {
+			return nil, compErr
+		}
+		modCache[cacheKey] = dep
+		return dep, nil
+	})
 }
 
 func (ctx *tc39TestCtx) runTC39Module(name, src string, includes []string, vm *Runtime) (err error, phase string) {
@@ -666,25 +703,7 @@ func (ctx *tc39TestCtx) runTC39Module(name, src string, includes []string, vm *R
 		return
 	}
 	modCache[path.Clean(name)] = mp
-
-	vm.SetModuleResolver(func(referencingModule, specifier string) (*ModuleProgram, error) {
-		dir := path.Dir(referencingModule)
-		resolved := path.Clean(path.Join(dir, specifier))
-		if cached, ok := modCache[resolved]; ok {
-			return cached, nil
-		}
-		fullPath := path.Join(ctx.base, resolved)
-		b, readErr := os.ReadFile(fullPath)
-		if readErr != nil {
-			return nil, &Exception{val: vm.newSyntaxError(fmt.Sprintf("Cannot find module '%s': %v", specifier, readErr))}
-		}
-		dep, compErr := CompileModule(resolved, string(b))
-		if compErr != nil {
-			return nil, compErr
-		}
-		modCache[resolved] = dep
-		return dep, nil
-	})
+	ctx.setupTC39ModuleResolver(vm, modCache)
 
 	phase = "resolution"
 	inst := vm.getModuleInstance(mp)
@@ -693,12 +712,19 @@ func (ctx *tc39TestCtx) runTC39Module(name, src string, includes []string, vm *R
 	}
 
 	phase = "runtime"
-	err = vm.evaluateModule(inst)
+	evalPromise, evalErr := vm.evaluateModuleAsync(inst)
+	err = evalErr
 	if !isUncatchableException(err) {
 		if leaveErr := vm.leaveSafe(); leaveErr != nil {
 			if err == nil || isUncatchableException(leaveErr) {
 				err = leaveErr
 			}
+		}
+	}
+	if err == nil && evalPromise != nil {
+		p := evalPromise.self.(*Promise)
+		if p.state == PromiseStateRejected {
+			err = &Exception{val: p.result}
 		}
 	}
 	return

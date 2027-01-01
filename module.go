@@ -1,10 +1,15 @@
 package goja
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"sort"
+	"strings"
 
 	js_ast "github.com/dop251/goja/ast"
+	"github.com/dop251/goja/file"
 	"github.com/dop251/goja/parser"
 	"github.com/dop251/goja/token"
 	"github.com/dop251/goja/unistring"
@@ -25,10 +30,67 @@ func (_moduleHalt) exec(vm *vm) {
 // pointer for identical resolved modules.
 type ModuleResolver func(referencingModule, specifier string) (*ModuleProgram, error)
 
+// ModuleResolverWithAttributes resolves an import specifier along with its
+// import attributes (e.g. `with { type: "json" }`) relative to referencingModule.
+type ModuleResolverWithAttributes func(referencingModule, specifier string, attributes map[string]string) (*ModuleProgram, error)
+
+// ImportMetaCustomizer is an optional host hook invoked once when a module's
+// `import.meta` object is lazily created, allowing the host to populate
+// properties such as `url`.
+type ImportMetaCustomizer func(moduleName string, meta *Object)
+
 const maxModuleLinkDepth = 1024
 
+type moduleRequest struct {
+	specifier  string
+	attributes map[string]string
+	key        string // canonical cache key combining specifier + sorted attributes
+}
+
+func makeModuleRequest(specifier string, attrs map[string]string) moduleRequest {
+	if len(attrs) == 0 {
+		return moduleRequest{
+			specifier: specifier,
+			key:       specifier,
+		}
+	}
+	keys := make([]string, 0, len(attrs))
+	for k := range attrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var sb strings.Builder
+	sb.WriteString(specifier)
+	for _, k := range keys {
+		sb.WriteByte(0)
+		sb.WriteString(k)
+		sb.WriteByte('=')
+		sb.WriteString(attrs[k])
+	}
+	cp := make(map[string]string, len(attrs))
+	for k, v := range attrs {
+		cp[k] = v
+	}
+	return moduleRequest{
+		specifier:  specifier,
+		attributes: cp,
+		key:        sb.String(),
+	}
+}
+
+func astAttrsToMap(attrs []*js_ast.ImportAttribute) map[string]string {
+	if len(attrs) == 0 {
+		return nil
+	}
+	m := make(map[string]string, len(attrs))
+	for _, a := range attrs {
+		m[a.Key.String()] = a.Value.Value.String()
+	}
+	return m
+}
+
 type importEntry struct {
-	moduleRequest string
+	moduleRequest moduleRequest
 	importName    unistring.String // "*" for namespace import, "default" for default, or export name
 	localName     unistring.String
 	isNamespace   bool
@@ -37,7 +99,7 @@ type importEntry struct {
 
 type exportEntry struct {
 	exportName    unistring.String // empty for `export * from "mod"`
-	moduleRequest string           // empty for local exports
+	moduleRequest moduleRequest    // empty specifier for local exports
 	importName    unistring.String // "*" for `export * from` or `export * as ns from`, or imported export name
 	localName     unistring.String // empty for indirect/star exports
 	isStar        bool
@@ -45,15 +107,20 @@ type exportEntry struct {
 	offset        int
 }
 
-// ModuleProgram is a compiled, runtime-independent representation of an ECMAScript Module.
-// It can be run across one or more Runtime instances via Runtime.RunModule.
+// ModuleProgram is a compiled, runtime-independent representation of an ECMAScript Module
+// (source text module or synthetic JSON module).
+// It can be run across one or more Runtime instances via Runtime.RunModule or Runtime.RunModuleAsync.
 type ModuleProgram struct {
 	name string
 	prg  *Program
 
 	bodyStartPC int
+	hasTLA      bool
 
-	requestedModules      []string
+	isJSON  bool
+	jsonSrc string
+
+	requestedModules      []moduleRequest
 	importEntries         []importEntry
 	localExportEntries    []exportEntry
 	indirectExportEntries []exportEntry
@@ -76,8 +143,76 @@ func (m *ModuleProgram) Name() string {
 // module in source order (per ECMA-262 [[RequestedModules]], preserving duplicates).
 func (m *ModuleProgram) RequestedModules() []string {
 	out := make([]string, len(m.requestedModules))
-	copy(out, m.requestedModules)
+	for i, r := range m.requestedModules {
+		out[i] = r.specifier
+	}
 	return out
+}
+
+// CompileJSONModule validates JSON source text and creates a synthetic ES module
+// exporting the parsed JSON value as its sole `"default"` export (ECMA-262 ParseJSONModule).
+// Each Runtime that evaluates the returned ModuleProgram receives its own freshly
+// parsed, mutable JS value.
+func CompileJSONModule(name, src string) (*ModuleProgram, error) {
+	// Validate strict JSON syntax up front per ParseJSONModule
+	d := json.NewDecoder(strings.NewReader(src))
+	d.UseNumber()
+	var tmp interface{}
+	if err := d.Decode(&tmp); err != nil {
+		return nil, &CompilerSyntaxError{
+			CompilerError: CompilerError{
+				File:    file.NewFile(name, src, 1),
+				Message: fmt.Sprintf("Invalid JSON module: %v", err),
+			},
+		}
+	}
+	if tok, err := d.Token(); err != io.EOF {
+		return nil, &CompilerSyntaxError{
+			CompilerError: CompilerError{
+				File:    file.NewFile(name, src, 1),
+				Message: fmt.Sprintf("Unexpected token at end of JSON module: %v", tok),
+			},
+		}
+	}
+	// Go's encoding/json accepts trailing whitespace and standard JSON; validate no invalid JS JSON escapes/numbers via strict decode.
+	if err := validateJSONSyntax(src); err != nil {
+		return nil, &CompilerSyntaxError{
+			CompilerError: CompilerError{
+				File:    file.NewFile(name, src, 1),
+				Message: err.Error(),
+			},
+		}
+	}
+
+	mp := &ModuleProgram{
+		name:    name,
+		isJSON:  true,
+		jsonSrc: src,
+		prg:     &Program{src: file.NewFile(name, src, 1)},
+		localExportEntries: []exportEntry{
+			{
+				exportName: "default",
+				localName:  defaultExportBindingName,
+			},
+		},
+		envSize: 1,
+		envNames: map[unistring.String]uint32{
+			defaultExportBindingName: 0 | maskConst | maskStrict,
+		},
+		localIsVar: map[unistring.String]bool{},
+		localSlotMap: map[unistring.String]uint32{
+			defaultExportBindingName: 0,
+		},
+	}
+	return mp, nil
+}
+
+func validateJSONSyntax(src string) error {
+	// Quick extra check: Go's json.Decoder matches RFC 8259 well, and Runtime.builtinJSON_parse handles the actual value creation.
+	if !json.Valid([]byte(src)) {
+		return errors.New("Invalid JSON module")
+	}
+	return nil
 }
 
 // ParseModule parses JavaScript source code with the ECMAScript Module goal.
@@ -143,6 +278,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 
 	mp := &ModuleProgram{
 		prg:          c.p,
+		hasTLA:       in.HasTLA,
 		localIsVar:   make(map[unistring.String]bool),
 		localSlotMap: make(map[unistring.String]uint32),
 	}
@@ -150,12 +286,12 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 		mp.name = in.File.Name()
 	}
 
-	addRequest := func(spec string) {
-		mp.requestedModules = append(mp.requestedModules, spec)
+	addRequest := func(req moduleRequest) {
+		mp.requestedModules = append(mp.requestedModules, req)
 	}
 
 	// First pass: collect imports, exports, lexical declarations, hoisted functions, var declarations,
-	// and validate all ES6 Module early errors (ECMA-262 15.2.1.1, 15.2.2.1, 15.2.3.1).
+	// and validate all ES6 Module early errors (ECMA-262 16.2.1.1, 16.2.2.1, 16.2.3.1).
 	lexNames := make(map[unistring.String]int)
 	exportedNames := make(map[unistring.String]struct{})
 	importByLocal := make(map[unistring.String]importEntry)
@@ -212,7 +348,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 	for _, st := range in.Body {
 		switch st := st.(type) {
 		case *js_ast.ImportDeclaration:
-			req := st.From.Value.String()
+			req := makeModuleRequest(st.From.Value.String(), astAttrsToMap(st.Attributes))
 			addRequest(req)
 			if st.DefaultBinding != nil {
 				name := st.DefaultBinding.Name
@@ -271,7 +407,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 
 		case *js_ast.ExportDeclaration:
 			if st.From != nil {
-				req := st.From.Value.String()
+				req := makeModuleRequest(st.From.Value.String(), astAttrsToMap(st.Attributes))
 				addRequest(req)
 				if st.All {
 					if st.HasNamespace {
@@ -554,6 +690,10 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 		}
 	}
 
+	if mp.hasTLA {
+		c.emit(loadUndef, ret)
+	}
+
 	// Ensure every binding in modScope is placed in stash
 	for _, b := range modScope.bindings {
 		b.inStash = true
@@ -586,6 +726,7 @@ const (
 	moduleLinking
 	moduleLinked
 	moduleEvaluating
+	moduleEvaluatingAsync
 	moduleEvaluated
 )
 
@@ -605,14 +746,48 @@ type moduleInstance struct {
 	dfsAncestorIndex int
 	evalError        error
 
+	// Async module evaluation fields (ECMA-262 §16.2.1.5)
+	asyncEvaluation    bool
+	asyncEvalOrder     int
+	topLevelCapability *promiseCapability
+	asyncParentModules []*moduleInstance
+	pendingAsyncDeps   int
+	cycleRoot          *moduleInstance
+
 	resolvedDeps map[string]*moduleInstance
 	env          *stash
 	namespace    *Object
+	meta         *Object
+}
+
+func (m *moduleInstance) getImportMeta() *Object {
+	if m.meta != nil {
+		return m.meta
+	}
+	meta := m.r.newBaseObject(nil, classObject).val
+	if m.r.importMetaCustomizer != nil {
+		m.r.importMetaCustomizer(m.prg.name, meta)
+	}
+	m.meta = meta
+	return meta
 }
 
 // SetModuleResolver configures the host callback used to resolve imported module specifiers.
 func (r *Runtime) SetModuleResolver(resolver ModuleResolver) {
 	r.moduleResolver = resolver
+	r.moduleResolverWithAttributes = nil
+}
+
+// SetModuleResolverWithAttributes configures a host callback that also receives
+// import attributes (such as `with { type: "json" }`).
+func (r *Runtime) SetModuleResolverWithAttributes(resolver ModuleResolverWithAttributes) {
+	r.moduleResolverWithAttributes = resolver
+}
+
+// SetImportMetaCustomizer sets an optional hook invoked when a module's `import.meta`
+// object is created, allowing the host to define properties such as `url`.
+func (r *Runtime) SetImportMetaCustomizer(fn ImportMetaCustomizer) {
+	r.importMetaCustomizer = fn
 }
 
 // DeleteModule removes a compiled ModuleProgram's instance state from this Runtime,
@@ -636,13 +811,13 @@ func (r *Runtime) RunModuleString(name, src string) (*Object, error) {
 }
 
 // RunModule links and evaluates a compiled ModuleProgram in this Runtime,
-// returning its Module Namespace exotic object.
+// draining microtasks and returning its Module Namespace exotic object.
 func (r *Runtime) RunModule(mp *ModuleProgram) (ns *Object, err error) {
 	inst := r.getModuleInstance(mp)
 	if err = r.linkModule(inst); err != nil {
 		return nil, err
 	}
-	err = r.evaluateModule(inst)
+	evalPromise, err := r.evaluateModuleAsync(inst)
 	if len(r.vm.callStack) == 0 && !isUncatchableException(err) {
 		if leaveErr := r.leaveSafe(); leaveErr != nil {
 			if err == nil || isUncatchableException(leaveErr) {
@@ -653,7 +828,68 @@ func (r *Runtime) RunModule(mp *ModuleProgram) (ns *Object, err error) {
 	if err != nil {
 		return nil, err
 	}
+	if evalPromise != nil {
+		p := evalPromise.self.(*Promise)
+		if p.state == PromiseStateRejected {
+			return nil, &Exception{val: p.result}
+		}
+	}
 	return r.getModuleNamespace(inst)
+}
+
+// RunModuleAsync links and evaluates a compiled ModuleProgram, returning the
+// evaluation Promise (which resolves to the Module Namespace exotic object or
+// rejects with any evaluation error).
+func (r *Runtime) RunModuleAsync(mp *ModuleProgram) (*Promise, error) {
+	inst := r.getModuleInstance(mp)
+	if err := r.linkModule(inst); err != nil {
+		return nil, err
+	}
+	cap := r.newPromiseCapability(r.getPromise())
+	evalPromise, err := r.evaluateModuleAsync(inst)
+	if err != nil {
+		if isUncatchableException(err) {
+			return nil, err
+		}
+		cap.reject(r.errorToValue(err))
+		return cap.promise.self.(*Promise), nil
+	}
+	if evalPromise != nil {
+		evalPromise.self.(*Promise).addReactions(
+			&promiseReaction{
+				typ: promiseReactionFulfill,
+				handler: &jobCallback{callback: func(FunctionCall) Value {
+					ns, nsErr := r.getModuleNamespace(inst)
+					if nsErr != nil {
+						cap.reject(r.errorToValue(nsErr))
+					} else {
+						cap.resolve(ns)
+					}
+					return _undefined
+				}},
+			},
+			&promiseReaction{
+				typ: promiseReactionReject,
+				handler: &jobCallback{callback: func(call FunctionCall) Value {
+					cap.reject(call.Argument(0))
+					return _undefined
+				}},
+			},
+		)
+	} else {
+		ns, nsErr := r.getModuleNamespace(inst)
+		if nsErr != nil {
+			cap.reject(r.errorToValue(nsErr))
+		} else {
+			cap.resolve(ns)
+		}
+	}
+	if len(r.vm.callStack) == 0 {
+		if leaveErr := r.leaveSafe(); leaveErr != nil {
+			return nil, leaveErr
+		}
+	}
+	return cap.promise.self.(*Promise), nil
 }
 
 func (r *Runtime) leaveSafe() (err error) {
@@ -699,33 +935,48 @@ func (r *Runtime) getModuleInstance(mp *ModuleProgram) *moduleInstance {
 	return inst
 }
 
-func (r *Runtime) resolveImportedModule(referrer *moduleInstance, specifier string) (*moduleInstance, error) {
-	if referrer.resolvedDeps != nil {
-		if cached, ok := referrer.resolvedDeps[specifier]; ok {
-			return cached, nil
+func (r *Runtime) resolveModuleByName(referrerName string, req moduleRequest) (*moduleInstance, error) {
+	var mp *ModuleProgram
+	var err error
+	if r.moduleResolverWithAttributes != nil {
+		mp, err = r.moduleResolverWithAttributes(referrerName, req.specifier, req.attributes)
+	} else if r.moduleResolver != nil {
+		if len(req.attributes) > 0 {
+			return nil, &Exception{val: r.NewTypeError("Import attributes are not supported by the configured module resolver")}
 		}
+		mp, err = r.moduleResolver(referrerName, req.specifier)
+	} else {
+		return nil, &Exception{val: r.newSyntaxError(fmt.Sprintf("No module resolver configured to resolve '%s'", req.specifier))}
 	}
-	if r.moduleResolver == nil {
-		return nil, &Exception{val: r.newSyntaxError(fmt.Sprintf("No module resolver configured to resolve '%s'", specifier))}
-	}
-	mp, err := r.moduleResolver(referrer.prg.name, specifier)
 	if err != nil {
 		return nil, r.wrapCompilerError(err)
 	}
 	if mp == nil {
-		return nil, &Exception{val: r.newSyntaxError(fmt.Sprintf("Module '%s' not found", specifier))}
+		return nil, &Exception{val: r.newSyntaxError(fmt.Sprintf("Module '%s' not found", req.specifier))}
 	}
-	inst := r.getModuleInstance(mp)
+	return r.getModuleInstance(mp), nil
+}
+
+func (r *Runtime) resolveImportedModule(referrer *moduleInstance, req moduleRequest) (*moduleInstance, error) {
+	if referrer.resolvedDeps != nil {
+		if cached, ok := referrer.resolvedDeps[req.key]; ok {
+			return cached, nil
+		}
+	}
+	inst, err := r.resolveModuleByName(referrer.prg.name, req)
+	if err != nil {
+		return nil, err
+	}
 	if referrer.resolvedDeps == nil {
 		referrer.resolvedDeps = make(map[string]*moduleInstance)
 	}
-	referrer.resolvedDeps[specifier] = inst
+	referrer.resolvedDeps[req.key] = inst
 	return inst, nil
 }
 
-// linkModule implements ECMA-262 15.2.1.16.4 Link() / Instantiate()
+// linkModule implements ECMA-262 16.2.1.5.2 Link()
 func (r *Runtime) linkModule(m *moduleInstance) error {
-	if m.status == moduleLinked || m.status == moduleEvaluating || m.status == moduleEvaluated {
+	if m.status == moduleLinked || m.status == moduleEvaluating || m.status == moduleEvaluatingAsync || m.status == moduleEvaluated {
 		return nil
 	}
 	var stack []*moduleInstance
@@ -756,7 +1007,7 @@ func (r *Runtime) linkModule(m *moduleInstance) error {
 }
 
 func (r *Runtime) innerModuleLinking(m *moduleInstance, stack *[]*moduleInstance, index int) (int, error) {
-	if m.status == moduleLinking || m.status == moduleLinked || m.status == moduleEvaluating || m.status == moduleEvaluated {
+	if m.status == moduleLinking || m.status == moduleLinked || m.status == moduleEvaluating || m.status == moduleEvaluatingAsync || m.status == moduleEvaluated {
 		return index, nil
 	}
 	if len(*stack) >= maxModuleLinkDepth {
@@ -804,6 +1055,11 @@ func (r *Runtime) innerModuleLinking(m *moduleInstance, stack *[]*moduleInstance
 }
 
 func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
+	if m.prg.isJSON {
+		r.prepareModuleEnv(m)
+		return nil
+	}
+
 	// Step 1: Verify all indirectExportEntries resolve unambiguously
 	for _, ee := range m.prg.indirectExportEntries {
 		res, err := m.resolveExport(ee.exportName, nil)
@@ -815,7 +1071,7 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 				CompilerError: CompilerError{
 					File:    m.prg.prg.src,
 					Offset:  ee.offset,
-					Message: fmt.Sprintf("The requested module '%s' does not provide an export named '%s'", ee.moduleRequest, ee.importName),
+					Message: fmt.Sprintf("The requested module '%s' does not provide an export named '%s'", ee.moduleRequest.specifier, ee.importName),
 				},
 			})
 		}
@@ -824,7 +1080,7 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 				CompilerError: CompilerError{
 					File:    m.prg.prg.src,
 					Offset:  ee.offset,
-					Message: fmt.Sprintf("Ambiguous export '%s' from module '%s'", ee.importName, ee.moduleRequest),
+					Message: fmt.Sprintf("Ambiguous export '%s' from module '%s'", ee.importName, ee.moduleRequest.specifier),
 				},
 			})
 		}
@@ -856,7 +1112,7 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 					CompilerError: CompilerError{
 						File:    m.prg.prg.src,
 						Offset:  ie.offset,
-						Message: fmt.Sprintf("The requested module '%s' does not provide an export named '%s'", ie.moduleRequest, ie.importName),
+						Message: fmt.Sprintf("The requested module '%s' does not provide an export named '%s'", ie.moduleRequest.specifier, ie.importName),
 					},
 				})
 			}
@@ -865,7 +1121,7 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 					CompilerError: CompilerError{
 						File:    m.prg.prg.src,
 						Offset:  ie.offset,
-						Message: fmt.Sprintf("Ambiguous export '%s' from module '%s'", ie.importName, ie.moduleRequest),
+						Message: fmt.Sprintf("Ambiguous export '%s' from module '%s'", ie.importName, ie.moduleRequest.specifier),
 					},
 				})
 			}
@@ -873,7 +1129,6 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 				env.indirect = make([]*indirectBinding, len(env.values))
 			}
 			if res.bindingName == "*namespace*" {
-				// `import { ns } from "reexporter"` where reexporter did `export * as ns from "target"`
 				ns, err := r.getModuleNamespace(res.module)
 				if err != nil {
 					return err
@@ -881,7 +1136,6 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 				nsStash := &stash{values: []Value{ns}}
 				env.indirect[localSlot] = &indirectBinding{stash: nsStash, idx: 0}
 			} else {
-				// Ensure target module's env exists (in cyclic linking, target may still be on stack)
 				res.module.ensureEnvAllocated()
 				targetSlot := res.module.prg.localSlotMap[res.bindingName]
 				env.indirect[localSlot] = &indirectBinding{
@@ -908,11 +1162,14 @@ func (m *moduleInstance) ensureEnvAllocated() {
 		env := &stash{
 			values: make([]Value, m.prg.envSize),
 			names:  m.prg.envNames,
+			module: m,
 			outer:  &m.r.global.stash,
 		}
-		env.values[m.prg.thisSlot] = _undefined
-		for _, slot := range m.prg.varSlots {
-			env.values[slot] = _undefined
+		if !m.prg.isJSON {
+			env.values[m.prg.thisSlot] = _undefined
+			for _, slot := range m.prg.varSlots {
+				env.values[slot] = _undefined
+			}
 		}
 		m.env = env
 	}
@@ -928,9 +1185,7 @@ type resolvePair struct {
 	name unistring.String
 }
 
-// resolveExport implements ECMA-262 15.2.1.16.3 ResolveExport(exportName, resolveSet).
-// resolveSet is shared across recursive calls per the specification to prevent
-// infinite recursion on cycles and exponential blowup on diamond export-* graphs.
+// resolveExport implements ECMA-262 16.2.1.6.3 ResolveExport(exportName, resolveSet).
 func (m *moduleInstance) resolveExport(exportName unistring.String, resolveSet map[resolvePair]struct{}) (*resolvedExport, error) {
 	if resolveSet == nil {
 		resolveSet = make(map[resolvePair]struct{})
@@ -988,7 +1243,7 @@ func (m *moduleInstance) resolveExport(exportName unistring.String, resolveSet m
 	return starResolution, nil
 }
 
-// getExportedNames implements ECMA-262 15.2.1.16.2 GetExportedNames(exportStarSet)
+// getExportedNames implements ECMA-262 16.2.1.6.2 GetExportedNames(exportStarSet)
 func (m *moduleInstance) getExportedNames(exportStarSet map[*moduleInstance]bool) ([]unistring.String, error) {
 	if exportStarSet == nil {
 		exportStarSet = make(map[*moduleInstance]bool)
@@ -1031,28 +1286,50 @@ func (m *moduleInstance) getExportedNames(exportStarSet map[*moduleInstance]bool
 	return names, nil
 }
 
-// evaluateModule implements ECMA-262 15.2.1.16.5 Evaluate()
-func (r *Runtime) evaluateModule(m *moduleInstance) (retErr error) {
+func (r *Runtime) errorToValue(err error) Value {
+	if err == nil {
+		return _undefined
+	}
+	if ex, ok := err.(*Exception); ok {
+		return ex.val
+	}
+	if _, ok := err.(*CompilerSyntaxError); ok {
+		return r.newSyntaxError(err.Error())
+	}
+	return r.NewGoError(err)
+}
+
+// evaluateModuleAsync implements ECMA-262 §16.2.1.5.3 Evaluate() supporting both
+// synchronous modules and async Top-Level Await module graphs.
+// For synchronous modules that finish immediately, returns (nil, err).
+// For modules participating in async evaluation, returns (topLevelPromise, nil).
+func (r *Runtime) evaluateModuleAsync(m *moduleInstance) (evalPromise *Object, retErr error) {
+	if m.status == moduleEvaluatingAsync || m.status == moduleEvaluated {
+		if m.cycleRoot != nil {
+			m = m.cycleRoot
+		}
+	}
+	if m.topLevelCapability != nil {
+		return m.topLevelCapability.promise, nil
+	}
 	if m.status == moduleEvaluated {
-		return m.evalError
+		return nil, m.evalError
 	}
 	if m.status == moduleEvaluating {
-		return fmt.Errorf("module '%s' is already evaluating", m.prg.name)
+		return nil, fmt.Errorf("module '%s' is already evaluating", m.prg.name)
 	}
 	if m.status != moduleLinked {
-		return fmt.Errorf("module '%s' is not linked", m.prg.name)
+		return nil, fmt.Errorf("module '%s' is not linked", m.prg.name)
 	}
+
 	var stack []*moduleInstance
 	succeeded := false
 	defer func() {
 		if !succeeded {
-			// If evaluation failed with a catchable JS exception, record evalError per ECMA-262.
-			// If evaluation aborted due to an uncatchable host error (e.g. InterruptedError)
-			// or a Go panic, revert evaluating modules back to moduleLinked so they are not
-			// permanently poisoned in this runtime.
 			recordErr := retErr != nil && !isUncatchableException(retErr)
 			for _, mod := range stack {
 				if mod.status == moduleEvaluating {
+					mod.asyncEvaluation = false
 					if recordErr {
 						mod.status = moduleEvaluated
 						mod.evalError = retErr
@@ -1062,6 +1339,7 @@ func (r *Runtime) evaluateModule(m *moduleInstance) (retErr error) {
 				}
 			}
 			if m.status == moduleEvaluating {
+				m.asyncEvaluation = false
 				if recordErr {
 					m.status = moduleEvaluated
 					m.evalError = retErr
@@ -1071,12 +1349,20 @@ func (r *Runtime) evaluateModule(m *moduleInstance) (retErr error) {
 			}
 		}
 	}()
+
 	if _, err := r.innerModuleEvaluation(m, &stack, 0); err != nil {
 		retErr = err
-		return retErr
+		return nil, retErr
 	}
 	succeeded = true
-	return nil
+
+	if m.asyncEvaluation {
+		if m.topLevelCapability == nil {
+			m.topLevelCapability = r.newPromiseCapability(r.getPromise())
+		}
+		return m.topLevelCapability.promise, nil
+	}
+	return nil, m.evalError
 }
 
 func (r *Runtime) innerModuleEvaluation(m *moduleInstance, stack *[]*moduleInstance, index int) (int, error) {
@@ -1086,7 +1372,7 @@ func (r *Runtime) innerModuleEvaluation(m *moduleInstance, stack *[]*moduleInsta
 		}
 		return index, nil
 	}
-	if m.status == moduleEvaluating {
+	if m.status == moduleEvaluating || m.status == moduleEvaluatingAsync {
 		return index, nil
 	}
 	if m.status != moduleLinked || m.env == nil {
@@ -1096,6 +1382,7 @@ func (r *Runtime) innerModuleEvaluation(m *moduleInstance, stack *[]*moduleInsta
 	m.status = moduleEvaluating
 	m.dfsIndex = index
 	m.dfsAncestorIndex = index
+	m.pendingAsyncDeps = 0
 	index++
 	*stack = append(*stack, m)
 
@@ -1112,11 +1399,31 @@ func (r *Runtime) innerModuleEvaluation(m *moduleInstance, stack *[]*moduleInsta
 			if required.dfsAncestorIndex < m.dfsAncestorIndex {
 				m.dfsAncestorIndex = required.dfsAncestorIndex
 			}
+		} else {
+			if required.cycleRoot != nil {
+				required = required.cycleRoot
+			}
+			if required.status == moduleEvaluated && required.evalError != nil {
+				return index, required.evalError
+			}
+		}
+		if required.asyncEvaluation {
+			m.pendingAsyncDeps++
+			required.asyncParentModules = append(required.asyncParentModules, m)
 		}
 	}
 
-	if err := r.runModuleCode(m, m.prg.bodyStartPC); err != nil {
-		return index, err
+	if m.pendingAsyncDeps > 0 || m.prg.hasTLA {
+		m.asyncEvaluation = true
+		m.asyncEvalOrder = r.nextAsyncEvalOrder
+		r.nextAsyncEvalOrder++
+		if m.pendingAsyncDeps == 0 {
+			r.executeAsyncModule(m)
+		}
+	} else {
+		if err := r.executeSyncModule(m); err != nil {
+			return index, err
+		}
 	}
 
 	if m.dfsAncestorIndex == m.dfsIndex {
@@ -1124,7 +1431,12 @@ func (r *Runtime) innerModuleEvaluation(m *moduleInstance, stack *[]*moduleInsta
 			n := len(*stack) - 1
 			required := (*stack)[n]
 			*stack = (*stack)[:n]
-			required.status = moduleEvaluated
+			if !required.asyncEvaluation {
+				required.status = moduleEvaluated
+			} else {
+				required.status = moduleEvaluatingAsync
+			}
+			required.cycleRoot = m
 			if required == m {
 				break
 			}
@@ -1132,6 +1444,228 @@ func (r *Runtime) innerModuleEvaluation(m *moduleInstance, stack *[]*moduleInsta
 	}
 
 	return index, nil
+}
+
+func (r *Runtime) executeSyncModule(m *moduleInstance) error {
+	if m.prg.isJSON {
+		var val Value
+		ex := r.vm.try(func() {
+			val = r.builtinJSON_parse(FunctionCall{
+				Arguments: []Value{newStringValue(m.prg.jsonSrc)},
+			})
+		})
+		if ex != nil {
+			return ex
+		}
+		m.env.values[0] = val
+		return nil
+	}
+	return r.runModuleCode(m, m.prg.bodyStartPC)
+}
+
+// executeAsyncModule implements ECMA-262 §16.2.1.5.3.2 ExecuteAsyncModule(module)
+func (r *Runtime) executeAsyncModule(m *moduleInstance) {
+	ar := &asyncRunner{}
+	p := ar.startModule(r, m)
+	p.self.(*Promise).addReactions(
+		&promiseReaction{
+			typ: promiseReactionFulfill,
+			handler: &jobCallback{callback: func(FunctionCall) Value {
+				r.asyncModuleExecutionFulfilled(m)
+				return _undefined
+			}},
+		},
+		&promiseReaction{
+			typ: promiseReactionReject,
+			handler: &jobCallback{callback: func(call FunctionCall) Value {
+				r.asyncModuleExecutionRejected(m, &Exception{val: call.Argument(0)})
+				return _undefined
+			}},
+		},
+	)
+}
+
+// gatherAvailableAncestors implements ECMA-262 §16.2.1.5.3.3 GatherAvailableAncestors(module, execList)
+func gatherAvailableAncestors(m *moduleInstance, execList *[]*moduleInstance, inList map[*moduleInstance]struct{}) {
+	for _, parent := range m.asyncParentModules {
+		if _, exists := inList[parent]; exists {
+			continue
+		}
+		if parent.cycleRoot != nil && parent.cycleRoot.evalError != nil {
+			continue
+		}
+		if parent.pendingAsyncDeps <= 0 {
+			continue
+		}
+		parent.pendingAsyncDeps--
+		if parent.pendingAsyncDeps == 0 {
+			inList[parent] = struct{}{}
+			*execList = append(*execList, parent)
+			if !parent.prg.hasTLA {
+				gatherAvailableAncestors(parent, execList, inList)
+			}
+		}
+	}
+}
+
+// asyncModuleExecutionFulfilled implements ECMA-262 §16.2.1.5.3.4 AsyncModuleExecutionFulfilled(module)
+func (r *Runtime) asyncModuleExecutionFulfilled(m *moduleInstance) {
+	if m.status == moduleEvaluated {
+		return
+	}
+	m.asyncEvaluation = false
+	m.status = moduleEvaluated
+	if m.topLevelCapability != nil {
+		m.topLevelCapability.resolve(_undefined)
+	}
+
+	var execList []*moduleInstance
+	inList := make(map[*moduleInstance]struct{})
+	gatherAvailableAncestors(m, &execList, inList)
+
+	sort.Slice(execList, func(i, j int) bool {
+		return execList[i].asyncEvalOrder < execList[j].asyncEvalOrder
+	})
+
+	for _, anc := range execList {
+		if anc.status == moduleEvaluated {
+			continue
+		}
+		if anc.prg.hasTLA {
+			r.executeAsyncModule(anc)
+		} else {
+			err := r.executeSyncModule(anc)
+			if err != nil {
+				r.asyncModuleExecutionRejected(anc, err)
+			} else {
+				anc.asyncEvaluation = false
+				anc.status = moduleEvaluated
+				if anc.topLevelCapability != nil {
+					anc.topLevelCapability.resolve(_undefined)
+				}
+			}
+		}
+	}
+}
+
+// asyncModuleExecutionRejected implements ECMA-262 §16.2.1.5.3.5 AsyncModuleExecutionRejected(module, error)
+func (r *Runtime) asyncModuleExecutionRejected(m *moduleInstance, err error) {
+	if m.status == moduleEvaluated {
+		return
+	}
+	m.evalError = err
+	m.status = moduleEvaluated
+	m.asyncEvaluation = false
+
+	if m.topLevelCapability != nil {
+		m.topLevelCapability.reject(r.errorToValue(err))
+	}
+	for _, parent := range m.asyncParentModules {
+		r.asyncModuleExecutionRejected(parent, err)
+	}
+}
+
+// evalDynamicImport implements ECMA-262 §13.3.10.1 EvaluateImportCall(specifier, options)
+func (r *Runtime) evalDynamicImport(referrerName string, specVal, optsVal Value) *Object {
+	cap := r.newPromiseCapability(r.getPromise())
+
+	var spec string
+	var attrs map[string]string
+
+	ex := r.vm.try(func() {
+		spec = specVal.toString().String()
+		if optsVal != nil && optsVal != _undefined {
+			optsObj, ok := optsVal.(*Object)
+			if !ok {
+				panic(r.NewTypeError("The second argument to import() must be an object"))
+			}
+			withVal := optsObj.self.getStr("with", optsObj)
+			if withVal != nil && withVal != _undefined {
+				withObj, ok := withVal.(*Object)
+				if !ok {
+					panic(r.NewTypeError("The 'with' option of import() must be an object"))
+				}
+				keys := withObj.self.stringKeys(true, nil)
+				for _, kv := range keys {
+					k := kv.string()
+					prop := withObj.self.getOwnPropStr(k)
+					if prop == nil {
+						continue
+					}
+					enumerable := true
+					if vp, ok := prop.(*valueProperty); ok {
+						enumerable = vp.enumerable
+					}
+					if !enumerable {
+						continue
+					}
+					val := withObj.self.getStr(k, withObj)
+					sVal, ok := val.(String)
+					if !ok {
+						panic(r.NewTypeError("Import attribute value must be a string"))
+					}
+					if attrs == nil {
+						attrs = make(map[string]string)
+					}
+					attrs[k.String()] = sVal.String()
+				}
+			}
+		}
+	})
+	if ex != nil {
+		cap.reject(ex.val)
+		return cap.promise
+	}
+
+	req := makeModuleRequest(spec, attrs)
+	r.enqueuePromiseJob(func() {
+		inst, err := r.resolveModuleByName(referrerName, req)
+		if err != nil {
+			cap.reject(r.errorToValue(err))
+			return
+		}
+		if err = r.linkModule(inst); err != nil {
+			cap.reject(r.errorToValue(err))
+			return
+		}
+		evalPromise, err := r.evaluateModuleAsync(inst)
+		if err != nil {
+			cap.reject(r.errorToValue(err))
+			return
+		}
+		if evalPromise != nil {
+			evalPromise.self.(*Promise).addReactions(
+				&promiseReaction{
+					typ: promiseReactionFulfill,
+					handler: &jobCallback{callback: func(FunctionCall) Value {
+						ns, nsErr := r.getModuleNamespace(inst)
+						if nsErr != nil {
+							cap.reject(r.errorToValue(nsErr))
+						} else {
+							cap.resolve(ns)
+						}
+						return _undefined
+					}},
+				},
+				&promiseReaction{
+					typ: promiseReactionReject,
+					handler: &jobCallback{callback: func(call FunctionCall) Value {
+						cap.reject(call.Argument(0))
+						return _undefined
+					}},
+				},
+			)
+		} else {
+			ns, nsErr := r.getModuleNamespace(inst)
+			if nsErr != nil {
+				cap.reject(r.errorToValue(nsErr))
+			} else {
+				cap.resolve(ns)
+			}
+		}
+	})
+
+	return cap.promise
 }
 
 func (r *Runtime) runModuleCode(m *moduleInstance, startPC int) (err error) {

@@ -131,6 +131,8 @@ type _parser struct {
 	mode Mode
 	opts options
 
+	hasTLA bool
+
 	file *file.File
 }
 
@@ -238,6 +240,7 @@ func (self *_parser) parse() (*ast.Program, error) {
 	defer self.closeScope()
 	if self.opts.isModule {
 		self.scope.allowAwait = true
+		self.scope.inAsync = true
 	}
 	self.next()
 	program := self.parseProgram()

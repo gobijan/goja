@@ -145,6 +145,16 @@ type compiledNewTarget struct {
 	baseCompiledExpr
 }
 
+type compiledImportMeta struct {
+	baseCompiledExpr
+}
+
+type compiledImportCall struct {
+	baseCompiledExpr
+	source  compiledExpr
+	options compiledExpr
+}
+
 type compiledSequenceExpr struct {
 	baseCompiledExpr
 	sequence []compiledExpr
@@ -264,6 +274,15 @@ func (c *compiler) compileExpression(v ast.Expression) compiledExpr {
 		return c.compileNewExpression(v)
 	case *ast.MetaProperty:
 		return c.compileMetaProperty(v)
+	case *ast.ImportCall:
+		r := &compiledImportCall{
+			source: c.compileExpression(v.Source),
+		}
+		if v.Options != nil {
+			r.options = c.compileExpression(v.Options)
+		}
+		r.init(c, v.Import)
+		return r
 	case *ast.ObjectPattern:
 		return c.compileObjectAssignmentPattern(v)
 	case *ast.ArrayPattern:
@@ -2386,9 +2405,35 @@ func (e *compiledNewTarget) emitGetter(putOnStack bool) {
 	}
 }
 
+func (e *compiledImportMeta) emitGetter(putOnStack bool) {
+	if putOnStack {
+		e.addSrcMap()
+		e.c.emit(loadImportMeta)
+	}
+}
+
+func (e *compiledImportCall) emitGetter(putOnStack bool) {
+	e.source.emitGetter(true)
+	if e.options != nil {
+		e.options.emitGetter(true)
+	} else {
+		e.c.emit(loadUndef)
+	}
+	e.addSrcMap()
+	e.c.emit(dynamicImport)
+	if !putOnStack {
+		e.c.emit(pop)
+	}
+}
+
 func (c *compiler) compileMetaProperty(v *ast.MetaProperty) compiledExpr {
-	if v.Meta.Name == "new" || v.Property.Name != "target" {
+	if v.Meta.Name == "new" && v.Property.Name == "target" {
 		r := &compiledNewTarget{}
+		r.init(c, v.Idx0())
+		return r
+	}
+	if v.Meta.Name == "import" && v.Property.Name == "meta" {
+		r := &compiledImportMeta{}
 		r.init(c, v.Idx0())
 		return r
 	}

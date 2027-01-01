@@ -893,6 +893,7 @@ func (f *asyncFuncObject) vmCall(vm *vm, n int) {
 type asyncRunner struct {
 	gen        generator
 	promiseCap *promiseCapability
+	r          *Runtime
 	f          *Object
 	vmCall     func(*vm, int)
 }
@@ -920,7 +921,10 @@ func (ar *asyncRunner) onRejected(call FunctionCall) Value {
 }
 
 func (ar *asyncRunner) step(res Value, done bool, ex *Exception) *Exception {
-	r := ar.f.runtime
+	r := ar.r
+	if r == nil {
+		r = ar.f.runtime
+	}
 	for {
 		if done || ex != nil {
 			if ex == nil {
@@ -960,6 +964,7 @@ func (ar *asyncRunner) step(res Value, done bool, ex *Exception) *Exception {
 
 func (ar *asyncRunner) start(nArgs int) {
 	r := ar.f.runtime
+	ar.r = r
 	ar.gen.vm = r.vm
 	ar.promiseCap = r.newPromiseCapability(r.getPromise())
 	sp := r.vm.sp
@@ -973,6 +978,37 @@ func (ar *asyncRunner) start(nArgs int) {
 	if ex != nil {
 		r.vm.sp = sp - nArgs - 2
 	}
+}
+
+func (ar *asyncRunner) startModule(r *Runtime, m *moduleInstance) *Object {
+	ar.r = r
+	ar.gen.vm = r.vm
+	ar.promiseCap = r.newPromiseCapability(r.getPromise())
+	sp := r.vm.sp
+	ctx := ar.gen.enter()
+	defer ar.gen.leaveNext(ctx)
+
+	vm := r.vm
+	vm.pushCtx()
+	vm.stash = m.env
+	vm.privEnv = nil
+	vm.newTarget = nil
+	vm.args = 0
+	vm.stack.expand(sp + 1)
+	vm.stack[sp] = _undefined // callee
+	vm.stack[sp+1] = _undefined
+	vm.sb = sp + 1
+	vm.sp = sp + 2
+	vm.prg = m.prg.prg
+	vm.pc = m.prg.bodyStartPC
+	vm.result = _undefined
+
+	res, resType, ex := ar.gen.step()
+	ex = ar.step(res, resType == resultNormal, ex)
+	if ex != nil {
+		r.vm.sp = sp
+	}
+	return ar.promiseCap.promise
 }
 
 type generator struct {

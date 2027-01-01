@@ -631,18 +631,17 @@ func (self *_parser) parseObjectProperty() ast.Property {
 
 func (self *_parser) parseMethodDefinition(keyStartIdx file.Idx, kind ast.PropertyKind, generator, async bool) *ast.FunctionLiteral {
 	idx1 := self.idx
-	if generator != self.scope.allowYield {
-		self.scope.allowYield = generator
-		defer func() {
-			self.scope.allowYield = !generator
-		}()
-	}
-	if async != self.scope.allowAwait {
-		self.scope.allowAwait = async
-		defer func() {
-			self.scope.allowAwait = !async
-		}()
-	}
+	savedAllowYield := self.scope.allowYield
+	savedAllowAwait := self.scope.allowAwait
+	savedInAsync := self.scope.inAsync
+	self.scope.allowYield = generator
+	self.scope.allowAwait = async
+	self.scope.inAsync = false
+	defer func() {
+		self.scope.allowYield = savedAllowYield
+		self.scope.allowAwait = savedAllowAwait
+		self.scope.inAsync = savedInAsync
+	}()
 	parameterList := self.parseFunctionParameterList()
 	switch kind {
 	case ast.PropertyKindGet:
@@ -900,7 +899,9 @@ func (self *_parser) parseNewExpression() ast.Expression {
 func (self *_parser) parseLeftHandSideExpression() ast.Expression {
 
 	var left ast.Expression
-	if self.token == token.NEW {
+	if self.token == token.IMPORT && self.peek() == token.PERIOD {
+		left = self.parseImportMeta()
+	} else if self.token == token.NEW {
 		left = self.parseNewExpression()
 	} else {
 		left = self.parsePrimaryExpression()
@@ -932,7 +933,15 @@ func (self *_parser) parseLeftHandSideExpressionAllowCall() ast.Expression {
 
 	var left ast.Expression
 	start := self.idx
-	if self.token == token.NEW {
+	if self.token == token.IMPORT {
+		if tok := self.peek(); tok == token.LEFT_PARENTHESIS {
+			left = self.parseImportCall()
+		} else if tok == token.PERIOD {
+			left = self.parseImportMeta()
+		} else {
+			left = self.parsePrimaryExpression()
+		}
+	} else if self.token == token.NEW {
 		left = self.parseNewExpression()
 	} else {
 		left = self.parsePrimaryExpression()
@@ -1052,6 +1061,9 @@ func (self *_parser) parseUnaryExpression() ast.Expression {
 			}
 			if self.scope.inFuncParams {
 				self.errorInFuncParams(idx, "Illegal await-expression in formal parameters of async function")
+			}
+			if self.opts.isModule && !self.scope.inFunction {
+				self.hasTLA = true
 			}
 			return &ast.AwaitExpression{
 				Await:    idx,

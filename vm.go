@@ -37,6 +37,7 @@ type stash struct {
 	extraArgs []Value
 	names     map[unistring.String]uint32
 	indirect  []*indirectBinding
+	module    *moduleInstance
 	obj       *Object
 
 	outer *stash
@@ -3357,6 +3358,64 @@ func (g loadStashImport) exec(vm *vm) {
 		}
 	}
 	vm.push(v)
+	vm.pc++
+}
+
+func (vm *vm) currentModule() *moduleInstance {
+	for s := vm.stash; s != nil; s = s.outer {
+		if s.module != nil {
+			return s.module
+		}
+	}
+	return nil
+}
+
+func isRealScriptName(name string) bool {
+	return name != "" && name != "<eval>"
+}
+
+func (vm *vm) currentReferrerName() string {
+	if m := vm.currentModule(); m != nil {
+		return m.prg.name
+	}
+	if vm.prg != nil && vm.prg.src != nil && isRealScriptName(vm.prg.src.Name()) {
+		return vm.prg.src.Name()
+	}
+	for i := len(vm.callStack) - 1; i >= 0; i-- {
+		if f := vm.callStack[i]; f.prg != nil && f.prg.src != nil && isRealScriptName(f.prg.src.Name()) {
+			return f.prg.src.Name()
+		}
+	}
+	return ""
+}
+
+type _loadImportMeta struct{}
+
+var loadImportMeta _loadImportMeta
+
+func (_loadImportMeta) exec(vm *vm) {
+	m := vm.currentModule()
+	if m == nil {
+		vm.throw(vm.r.newSyntaxError("Cannot use 'import.meta' outside a module"))
+		return
+	}
+	vm.push(m.getImportMeta())
+	vm.pc++
+}
+
+type _dynamicImport struct{}
+
+var dynamicImport _dynamicImport
+
+func (_dynamicImport) exec(vm *vm) {
+	optsVal := vm.stack[vm.sp-1]
+	specVal := vm.stack[vm.sp-2]
+	vm.sp -= 2
+	vm.stack[vm.sp] = nil
+	vm.stack[vm.sp+1] = nil
+
+	p := vm.r.evalDynamicImport(vm.currentReferrerName(), specVal, optsVal)
+	vm.push(p)
 	vm.pc++
 }
 
