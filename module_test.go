@@ -209,3 +209,291 @@ func TestES6ModuleForbidsHTMLComments(t *testing.T) {
 		t.Fatal("expected SyntaxError for HTML close comment in module")
 	}
 }
+
+// Regression test for K2: resolver error during getModuleNamespace must return an error, not panic.
+func TestES6ModuleNamespaceResolverErrorNoPanic(t *testing.T) {
+	vm := New()
+	vm.SetModuleResolver(makeInMemoryResolver(t, map[string]string{
+		"./a.js": `
+			import "./b.js";
+			export * from "./missing.js";
+		`,
+		"./b.js": `
+			import * as a from "./a.js";
+			export const x = a;
+		`,
+	}))
+
+	_, err := vm.RunModuleString("entry.js", `import "./a.js";`)
+	if err == nil {
+		t.Fatal("expected error for missing module")
+	}
+}
+
+// Regression test for K3: non-caching resolver must not cause nil env or infinite recursion.
+func TestES6ModuleNonCachingResolver(t *testing.T) {
+	sources := map[string]string{
+		"./dep.js": `export const v = 7;`,
+	}
+	vm := New()
+	vm.SetModuleResolver(func(ref, spec string) (*ModuleProgram, error) {
+		src, ok := sources[spec]
+		if !ok {
+			return nil, fmt.Errorf("not found: %s", spec)
+		}
+		// Intentionally recompile every time without caching
+		return CompileModule(spec, src)
+	})
+
+	ns, err := vm.RunModuleString("main.js", `
+		import { v } from "./dep.js";
+		export const doubled = v * 2;
+	`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := ns.Get("doubled").ToInteger(); got != 14 {
+		t.Fatalf("expected 14, got %d", got)
+	}
+}
+
+// Regression test for K4: panic inside host resolver must not leave module wedged in linking state.
+func TestES6ModuleResolverPanicRecovery(t *testing.T) {
+	vm := New()
+	shouldPanic := true
+	dep, err := CompileModule("dep.js", `export const ok = 123;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := CompileModule("entry.js", `import { ok } from "./dep.js"; export const res = ok;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vm.SetModuleResolver(func(ref, spec string) (*ModuleProgram, error) {
+		if shouldPanic {
+			panic("boom from host resolver")
+		}
+		return dep, nil
+	})
+
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic from resolver")
+			}
+		}()
+		_, _ = vm.RunModule(entry)
+	}()
+
+	shouldPanic = false
+	ns, err := vm.RunModule(entry)
+	if err != nil {
+		t.Fatalf("expected retry after panic to succeed, got: %v", err)
+	}
+	if got := ns.Get("res").ToInteger(); got != 123 {
+		t.Fatalf("expected 123, got %d", got)
+	}
+}
+
+// Regression test for W1: promise microtasks from dependencies must not run before importing module body.
+func TestES6ModuleMicrotaskOrdering(t *testing.T) {
+	vm := New()
+	vm.SetModuleResolver(makeInMemoryResolver(t, map[string]string{
+		"./dep.js": `
+			export const log = [];
+			log.push("dep-sync");
+			Promise.resolve().then(() => log.push("dep-microtask"));
+		`,
+	}))
+
+	ns, err := vm.RunModuleString("main.js", `
+		import { log } from "./dep.js";
+		log.push("main-sync");
+		Promise.resolve().then(() => log.push("main-microtask"));
+		export { log };
+	`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got := fmt.Sprintf("%v", ns.Get("log").Export())
+	want := "[dep-sync main-sync dep-microtask main-microtask]"
+	if got != want {
+		t.Fatalf("unexpected microtask order: got %s, want %s", got, want)
+	}
+}
+
+// Regression test for W2: setting a property on Object.create(ns) must throw TypeError in strict mode.
+func TestES6ModuleNamespacePrototypeSetThrows(t *testing.T) {
+	vm := New()
+	vm.SetModuleResolver(makeInMemoryResolver(t, map[string]string{
+		"./m.js": `export const foo = 1;`,
+	}))
+
+	_, err := vm.RunModuleString("main.js", `
+		import * as ns from "./m.js";
+		const o = Object.create(ns);
+		o.foo = 2;
+	`)
+	if err == nil || !strings.Contains(err.Error(), "TypeError") {
+		t.Fatalf("expected TypeError when setting property via namespace prototype, got: %v", err)
+	}
+}
+
+// Regression test for W3: 'await' is a reserved identifier anywhere inside a module (even inside regular functions).
+func TestES6ModuleForbidsAwaitIdentifierInNestedFunctions(t *testing.T) {
+	cases := []string{
+		`function f() { var await; }`,
+		`function f(await) {}`,
+		`function f() { return await; }`,
+		`const f = () => { let await = 1; };`,
+		`function f() { var aw\u0061it; }`,
+	}
+	for _, src := range cases {
+		if _, err := CompileModule("mod.js", src); err == nil {
+			t.Fatalf("expected SyntaxError for %q in module", src)
+		}
+	}
+	// Async functions using await expression and property names named 'await' must still work.
+	valid := []string{
+		`export async function f(p) { return await p; }`,
+		`export const o = { await: 1 }; export const x = o.await;`,
+	}
+	for _, src := range valid {
+		if _, err := CompileModule("mod.js", src); err != nil {
+			t.Fatalf("unexpected error for %q: %v", src, err)
+		}
+	}
+}
+
+// Regression test for W4: diamond export-* graph must resolve in linear time without exponential blowup.
+func TestES6ModuleDiamondExportStarLinearTime(t *testing.T) {
+	const depth = 25
+	sources := make(map[string]string)
+	sources[fmt.Sprintf("./n%d.js", depth)] = `export const leaf = 42;`
+	for i := 0; i < depth; i++ {
+		next := fmt.Sprintf("./n%d.js", i+1)
+		// Two branches referencing the same downstream graph via export *
+		a := fmt.Sprintf("./a%d.js", i)
+		b := fmt.Sprintf("./b%d.js", i)
+		sources[a] = fmt.Sprintf(`export * from %q;`, next)
+		sources[b] = fmt.Sprintf(`export * from %q;`, next)
+		sources[fmt.Sprintf("./n%d.js", i)] = fmt.Sprintf("export * from %q;\nexport * from %q;\n", a, b)
+	}
+	vm := New()
+	vm.SetModuleResolver(makeInMemoryResolver(t, sources))
+
+	ns, err := vm.RunModuleString("main.js", `
+		import { leaf } from "./n0.js";
+		export { leaf };
+	`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := ns.Get("leaf").ToInteger(); got != 42 {
+		t.Fatalf("expected 42, got %d", got)
+	}
+}
+
+// Regression test for W5: InterruptedError must not permanently poison a module's evalError.
+func TestES6ModuleInterruptDoesNotPoisonModule(t *testing.T) {
+	vm := New()
+	shouldInterrupt := true
+	vm.Set("maybeInterrupt", func(call FunctionCall) Value {
+		if shouldInterrupt {
+			vm.Interrupt("timeout")
+		}
+		return vm.ToValue(99)
+	})
+
+	mp, err := CompileModule("m.js", `export const val = maybeInterrupt();`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = vm.RunModule(mp)
+	if err == nil {
+		t.Fatal("expected InterruptedError")
+	}
+	if _, ok := err.(*InterruptedError); !ok {
+		t.Fatalf("expected *InterruptedError, got %T: %v", err, err)
+	}
+
+	vm.ClearInterrupt()
+	shouldInterrupt = false
+	ns, err := vm.RunModule(mp)
+	if err != nil {
+		t.Fatalf("expected module retry after interrupt to succeed, got: %v", err)
+	}
+	if got := ns.Get("val").ToInteger(); got != 99 {
+		t.Fatalf("expected 99, got %d", got)
+	}
+}
+
+// Regression test for W6: RunModuleString must not accumulate leaked moduleInstances.
+func TestES6ModuleRunModuleStringNoLeak(t *testing.T) {
+	vm := New()
+	for i := 0; i < 20; i++ {
+		if _, err := vm.RunModuleString("tmp.js", `export const x = 1;`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(vm.moduleInstances); n != 0 {
+		t.Fatalf("expected 0 retained module instances after RunModuleString, got %d", n)
+	}
+}
+
+// Regression test for W7: Module Namespace Export() must return exported key-value map.
+func TestES6ModuleNamespaceExport(t *testing.T) {
+	vm := New()
+	ns, err := vm.RunModuleString("m.js", `
+		export const a = 1;
+		export const b = "hello";
+		export default true;
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exported, ok := ns.Export().(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected map[string]interface{}, got %T", ns.Export())
+	}
+	if exported["a"] != int64(1) || exported["b"] != "hello" || exported["default"] != true {
+		t.Fatalf("unexpected exported map: %#v", exported)
+	}
+}
+
+// Regression test for W8: syntax errors in dependencies are wrapped consistently as *Exception.
+func TestES6ModuleDependencySyntaxErrorWrapped(t *testing.T) {
+	vm := New()
+	vm.SetModuleResolver(makeInMemoryResolver(t, map[string]string{
+		"./bad.js": `export const = 1;`,
+	}))
+
+	_, err := vm.RunModuleString("main.js", `import "./bad.js";`)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if _, ok := err.(*Exception); !ok {
+		t.Fatalf("expected *Exception for dependency syntax error, got %T: %v", err, err)
+	}
+}
+
+// Regression test for IsModule AST guard in CompileAST / CompileModuleAST.
+func TestES6ModuleASTGoalMismatch(t *testing.T) {
+	modAST, err := ParseModule("m.js", `export const x = 1;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CompileAST(modAST, true); err == nil {
+		t.Fatal("expected CompileAST to reject module AST")
+	}
+
+	scriptAST, err := Parse("s.js", `const x = 1;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CompileModuleAST(scriptAST); err == nil {
+		t.Fatal("expected CompileModuleAST to reject script AST")
+	}
+}

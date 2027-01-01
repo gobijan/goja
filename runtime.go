@@ -1517,6 +1517,14 @@ func compile(name, src string, strict, inGlobal bool, evalVm *vm, parserOptions 
 }
 
 func compileAST(prg *js_ast.Program, strict, inGlobal bool, evalVm *vm) (p *Program, err error) {
+	if prg.IsModule {
+		return nil, &CompilerSyntaxError{
+			CompilerError: CompilerError{
+				File:    prg.File,
+				Message: "Cannot compile a module AST as a script; use CompileModuleAST",
+			},
+		}
+	}
 	c := newCompiler()
 
 	defer func() {

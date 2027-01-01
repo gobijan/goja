@@ -540,18 +540,18 @@ type (
 	}
 
 	ExportDeclaration struct {
-		Export          file.Idx
-		Default         bool
-		All             bool
-		Namespace       unistring.String
-		NamespaceIdx    file.Idx
-		NamespaceIsStr  bool
-		HasNamespace    bool
-		NamedExports    []*ExportSpecifier
-		From            *StringLiteral
-		Declaration     Statement
-		Expression      Expression
-		End             file.Idx
+		Export         file.Idx
+		Default        bool
+		All            bool
+		Namespace      unistring.String
+		NamespaceIdx   file.Idx
+		NamespaceIsStr bool
+		HasNamespace   bool
+		NamedExports   []*ExportSpecifier
+		From           *StringLiteral
+		Declaration    Statement
+		Expression     Expression
+		End            file.Idx
 	}
 )
 

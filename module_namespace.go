@@ -33,13 +33,17 @@ func (o *moduleNamespaceObject) readExport(name unistring.String) (Value, bool) 
 		return nil, false
 	}
 	if res.bindingName == "*namespace*" {
-		return o.val.runtime.getModuleNamespace(res.module), true
+		ns, err := o.val.runtime.getModuleNamespace(res.module)
+		if err != nil {
+			panic(err)
+		}
+		return ns, true
 	}
 	if res.module.env == nil {
 		panic(o.val.runtime.newReferenceError(name))
 	}
 	slot := res.module.prg.localSlotMap[res.bindingName]
-	if res.module.env.indirect != nil {
+	if int(slot) < len(res.module.env.indirect) {
 		if ib := res.module.env.indirect[slot]; ib != nil {
 			v := ib.stash.values[ib.idx]
 			if v == nil {
@@ -162,15 +166,15 @@ func (o *moduleNamespaceObject) setOwnSym(p *Symbol, v Value, throw bool) bool {
 }
 
 func (o *moduleNamespaceObject) setForeignStr(p unistring.String, v, receiver Value, throw bool) (bool, bool) {
-	return false, true
+	return o.setOwnStr(p, v, throw), true
 }
 
 func (o *moduleNamespaceObject) setForeignIdx(p valueInt, v, receiver Value, throw bool) (bool, bool) {
-	return false, true
+	return o.setOwnIdx(p, v, throw), true
 }
 
 func (o *moduleNamespaceObject) setForeignSym(p *Symbol, v, receiver Value, throw bool) (bool, bool) {
-	return false, true
+	return o.setOwnSym(p, v, throw), true
 }
 
 func (o *moduleNamespaceObject) defineOwnPropertyStr(name unistring.String, desc PropertyDescriptor, throw bool) bool {
@@ -248,6 +252,25 @@ func (o *moduleNamespaceObject) isExtensible() bool {
 
 func (o *moduleNamespaceObject) preventExtensions(throw bool) bool {
 	return true
+}
+
+func (o *moduleNamespaceObject) export(ctx *objectExportCtx) interface{} {
+	if v, exists := ctx.get(o.val); exists {
+		return v
+	}
+	keys := o.stringKeys(false, nil)
+	m := make(map[string]interface{}, len(keys))
+	ctx.put(o.val, m)
+	for _, itemName := range keys {
+		itemNameStr := itemName.String()
+		v := o.getStr(itemName.string(), nil)
+		if v != nil {
+			m[itemNameStr] = exportValue(v, ctx)
+		} else {
+			m[itemNameStr] = nil
+		}
+	}
+	return m
 }
 
 func (o *moduleNamespaceObject) stringKeys(all bool, accum []Value) []Value {

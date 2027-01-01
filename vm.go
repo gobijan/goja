@@ -36,7 +36,7 @@ type stash struct {
 	values    []Value
 	extraArgs []Value
 	names     map[unistring.String]uint32
-	indirect  map[uint32]*indirectBinding
+	indirect  []*indirectBinding
 	obj       *Object
 
 	outer *stash
@@ -693,7 +693,7 @@ func (s *stash) getByName(name unistring.String, strict bool) (v Value, exists b
 	}
 	if idx, exists := s.names[name]; exists {
 		slot := idx &^ maskTyp
-		if s.indirect != nil {
+		if int(slot) < len(s.indirect) {
 			if ib := s.indirect[slot]; ib != nil {
 				v := ib.stash.values[ib.idx]
 				if v == nil {
@@ -730,7 +730,7 @@ func (s *stash) getRefByName(name unistring.String, strict bool) ref {
 	} else {
 		if idx, exists := s.names[name]; exists {
 			slot := idx &^ maskTyp
-			if s.indirect != nil {
+			if int(slot) < len(s.indirect) {
 				if ib := s.indirect[slot]; ib != nil {
 					return &indirectRef{
 						n:  name,
@@ -3425,7 +3425,7 @@ func (g *loadMixedLex) exec(vm *vm) {
 		vm.push(_undefined)
 	}
 	if stash != nil {
-		if stash.indirect != nil {
+		if int(idx) < len(stash.indirect) {
 			if ib := stash.indirect[idx]; ib != nil {
 				v := ib.stash.values[ib.idx]
 				if v == nil {
@@ -3662,7 +3662,7 @@ func (r *resolveMixed) exec(vm *vm) {
 	}
 
 	if stash != nil {
-		if stash.indirect != nil {
+		if int(idx) < len(stash.indirect) {
 			if ib := stash.indirect[idx]; ib != nil {
 				ref = &indirectRef{n: r.name, ib: ib}
 				goto end

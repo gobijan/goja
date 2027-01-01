@@ -20,9 +20,9 @@ func (_moduleHalt) exec(vm *vm) {
 
 // ModuleResolver resolves an import specifier relative to referencingModule
 // and returns the compiled ModuleProgram.
-// Implementations should cache and return the same *ModuleProgram pointer
-// for identical resolved modules so module identity and singleton evaluation
-// semantics are preserved.
+// To preserve ECMAScript module identity across multiple importers of the same
+// module, implementations should return the same *ModuleProgram pointer for
+// identical resolved modules.
 type ModuleResolver func(referencingModule, specifier string) (*ModuleProgram, error)
 
 type importEntry struct {
@@ -30,6 +30,7 @@ type importEntry struct {
 	importName    unistring.String // "*" for namespace import, "default" for default, or export name
 	localName     unistring.String
 	isNamespace   bool
+	offset        int
 }
 
 type exportEntry struct {
@@ -39,6 +40,7 @@ type exportEntry struct {
 	localName     unistring.String // empty for indirect/star exports
 	isStar        bool
 	isNamespace   bool
+	offset        int
 }
 
 // ModuleProgram is a compiled, runtime-independent representation of an ECMAScript Module.
@@ -68,8 +70,8 @@ func (m *ModuleProgram) Name() string {
 	return m.name
 }
 
-// RequestedModules returns the list of module specifiers imported or re-exported by this module,
-// in source order.
+// RequestedModules returns the module specifiers imported or re-exported by this
+// module in source order (per ECMA-262 [[RequestedModules]], preserving duplicates).
 func (m *ModuleProgram) RequestedModules() []string {
 	out := make([]string, len(m.requestedModules))
 	copy(out, m.requestedModules)
@@ -93,8 +95,16 @@ func CompileModule(name, src string, options ...parser.Option) (*ModuleProgram, 
 	return CompileModuleAST(astPrg)
 }
 
-// CompileModuleAST compiles a parsed module AST into a ModuleProgram.
+// CompileModuleAST compiles a parsed module AST (produced by ParseModule) into a ModuleProgram.
 func CompileModuleAST(prg *js_ast.Program) (mp *ModuleProgram, err error) {
+	if !prg.IsModule {
+		return nil, &CompilerSyntaxError{
+			CompilerError: CompilerError{
+				File:    prg.File,
+				Message: "Cannot compile a script AST as a module; use ParseModule",
+			},
+		}
+	}
 	c := newCompiler()
 
 	defer func() {
@@ -138,15 +148,13 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 		mp.name = in.File.Name()
 	}
 
-	// Track requested modules in source order (deduplicating? Spec keeps RequestedModules list;
-	// preserving unique order is fine as spec iterates in order)
 	addRequest := func(spec string) {
 		mp.requestedModules = append(mp.requestedModules, spec)
 	}
 
 	// First pass: collect imports, exports, lexical declarations, hoisted functions, var declarations,
 	// and validate all ES6 Module early errors (ECMA-262 15.2.1.1, 15.2.2.1, 15.2.3.1).
-	lexNames := make(map[unistring.String]int) // name -> offset
+	lexNames := make(map[unistring.String]int)
 	exportedNames := make(map[unistring.String]struct{})
 	importByLocal := make(map[unistring.String]importEntry)
 
@@ -182,8 +190,9 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 	var defaultBinding *binding
 	var rawLocalExports []exportEntry
 
-	// Collect top-level var names first so we can check overlap with lexNames
+	// Collect top-level var names in deterministic source order
 	varNames := make(map[unistring.String]int)
+	var varOrder []unistring.String
 	for _, vd := range in.DeclarationList {
 		for _, item := range vd.List {
 			c.createBindings(item.Target, func(name unistring.String, offset int) {
@@ -191,6 +200,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 				c.checkIdentifierLName(name, offset)
 				if _, exists := varNames[name]; !exists {
 					varNames[name] = offset
+					varOrder = append(varOrder, name)
 				}
 			})
 		}
@@ -210,6 +220,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 					moduleRequest: req,
 					importName:    "default",
 					localName:     name,
+					offset:        offset,
 				}
 				mp.importEntries = append(mp.importEntries, ie)
 				importByLocal[name] = ie
@@ -228,6 +239,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 					importName:    "*",
 					localName:     name,
 					isNamespace:   true,
+					offset:        offset,
 				}
 				mp.importEntries = append(mp.importEntries, ie)
 				importByLocal[name] = ie
@@ -244,6 +256,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 					moduleRequest: req,
 					importName:    spec.Imported,
 					localName:     name,
+					offset:        offset,
 				}
 				mp.importEntries = append(mp.importEntries, ie)
 				importByLocal[name] = ie
@@ -260,79 +273,89 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 				addRequest(req)
 				if st.All {
 					if st.HasNamespace {
-						addExportName(st.Namespace, int(st.NamespaceIdx)-1)
+						offset := int(st.NamespaceIdx) - 1
+						addExportName(st.Namespace, offset)
 						mp.indirectExportEntries = append(mp.indirectExportEntries, exportEntry{
 							exportName:    st.Namespace,
 							moduleRequest: req,
 							importName:    "*",
 							isNamespace:   true,
+							offset:        offset,
 						})
 					} else {
 						mp.starExportEntries = append(mp.starExportEntries, exportEntry{
 							moduleRequest: req,
 							importName:    "*",
 							isStar:        true,
+							offset:        int(st.Export) - 1,
 						})
 					}
 				} else {
 					for _, spec := range st.NamedExports {
-						addExportName(spec.Exported, int(spec.ExportedIdx)-1)
+						offset := int(spec.ExportedIdx) - 1
+						addExportName(spec.Exported, offset)
 						mp.indirectExportEntries = append(mp.indirectExportEntries, exportEntry{
 							exportName:    spec.Exported,
 							moduleRequest: req,
 							importName:    spec.Local,
+							offset:        int(spec.LocalIdx) - 1,
 						})
 					}
 				}
 			} else if st.Default {
-				addExportName("default", int(st.Export)-1)
+				offset := int(st.Export) - 1
+				addExportName("default", offset)
 				if st.Declaration != nil {
 					switch decl := st.Declaration.(type) {
 					case *js_ast.FunctionDeclaration:
 						if decl.Function.Name != nil {
 							name := decl.Function.Name.Name
-							offset := int(decl.Function.Name.Idx) - 1
-							addLexName(name, offset, true)
-							b, _ := modScope.bindNameLexical(name, true, offset)
+							fnOffset := int(decl.Function.Name.Idx) - 1
+							addLexName(name, fnOffset, true)
+							b, _ := modScope.bindNameLexical(name, true, fnOffset)
 							b.inStash = true
 							hoistedFuncs = append(hoistedFuncs, hoistedFunc{fn: decl.Function, binding: b})
 							rawLocalExports = append(rawLocalExports, exportEntry{
 								exportName: "default",
 								localName:  name,
+								offset:     fnOffset,
 							})
 						} else {
-							b, _ := modScope.bindNameLexical(defaultExportBindingName, true, int(st.Export)-1)
+							b, _ := modScope.bindNameLexical(defaultExportBindingName, true, offset)
 							b.inStash = true
 							defaultBinding = b
 							hoistedFuncs = append(hoistedFuncs, hoistedFunc{fn: decl.Function, binding: b, lhsName: "default"})
 							rawLocalExports = append(rawLocalExports, exportEntry{
 								exportName: "default",
 								localName:  defaultExportBindingName,
+								offset:     offset,
 							})
 						}
 					case *js_ast.ClassDeclaration:
 						if decl.Class.Name != nil {
 							name := decl.Class.Name.Name
-							offset := int(decl.Class.Name.Idx) - 1
-							addLexName(name, offset, true)
-							b, _ := modScope.bindNameLexical(name, true, offset)
+							clsOffset := int(decl.Class.Name.Idx) - 1
+							addLexName(name, clsOffset, true)
+							b, _ := modScope.bindNameLexical(name, true, clsOffset)
 							b.inStash = true
 							rawLocalExports = append(rawLocalExports, exportEntry{
 								exportName: "default",
 								localName:  name,
+								offset:     clsOffset,
 							})
 						} else {
-							b, _ := modScope.bindNameLexical(defaultExportBindingName, true, int(st.Export)-1)
+							b, _ := modScope.bindNameLexical(defaultExportBindingName, true, offset)
 							b.inStash = true
 							defaultBinding = b
 							rawLocalExports = append(rawLocalExports, exportEntry{
 								exportName: "default",
 								localName:  defaultExportBindingName,
+								offset:     offset,
 							})
 						}
 					}
 				} else {
-					b, _ := modScope.bindNameLexical(defaultExportBindingName, true, int(st.Export)-1)
+					b, _ := modScope.bindNameLexical(defaultExportBindingName, true, offset)
 					b.isConst = true
 					b.isStrict = true
 					b.inStash = true
@@ -340,6 +363,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 					rawLocalExports = append(rawLocalExports, exportEntry{
 						exportName: "default",
 						localName:  defaultExportBindingName,
+						offset:     offset,
 					})
 				}
 			} else if st.Declaration != nil {
@@ -351,6 +375,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 							rawLocalExports = append(rawLocalExports, exportEntry{
 								exportName: name,
 								localName:  name,
+								offset:     offset,
 							})
 						})
 					}
@@ -369,6 +394,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 							rawLocalExports = append(rawLocalExports, exportEntry{
 								exportName: name,
 								localName:  name,
+								offset:     offset,
 							})
 						})
 					}
@@ -383,6 +409,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 					rawLocalExports = append(rawLocalExports, exportEntry{
 						exportName: name,
 						localName:  name,
+						offset:     offset,
 					})
 				case *js_ast.ClassDeclaration:
 					name := decl.Class.Name.Name
@@ -394,6 +421,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 					rawLocalExports = append(rawLocalExports, exportEntry{
 						exportName: name,
 						localName:  name,
+						offset:     offset,
 					})
 				}
 			} else {
@@ -405,6 +433,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 					rawLocalExports = append(rawLocalExports, exportEntry{
 						exportName: spec.Exported,
 						localName:  spec.Local,
+						offset:     offset,
 					})
 				}
 			}
@@ -440,8 +469,9 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 		}
 	}
 
-	// Check var / lexical name collisions and bind all vars into moduleScope
-	for name, offset := range varNames {
+	// Check var / lexical name collisions and bind all vars in deterministic order
+	for _, name := range varOrder {
+		offset := varNames[name]
 		if _, exists := lexNames[name]; exists {
 			c.throwSyntaxErrorf(offset, "Identifier '%s' has already been declared", name)
 		}
@@ -450,12 +480,12 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 	}
 
 	// Verify every local export refers to a bound name in this module,
-	// and classify re-exports of imported bindings into indirectExportEntries (ECMA-262 15.2.1.16.1).
+	// and classify re-exports of imported bindings into indirectExportEntries (ECMA-262 16.2.1.7.1).
 	for _, ee := range rawLocalExports {
 		if ee.localName != defaultExportBindingName {
 			if _, isLex := lexNames[ee.localName]; !isLex {
 				if _, isVar := varNames[ee.localName]; !isVar {
-					c.throwSyntaxErrorf(0, "Export '%s' is not defined in module", ee.localName)
+					c.throwSyntaxErrorf(ee.offset, "Export '%s' is not defined in module", ee.localName)
 				}
 			}
 		}
@@ -465,6 +495,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 				moduleRequest: ie.moduleRequest,
 				importName:    ie.importName,
 				isNamespace:   ie.isNamespace,
+				offset:        ee.offset,
 			})
 		} else {
 			mp.localExportEntries = append(mp.localExportEntries, ee)
@@ -521,7 +552,7 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 		}
 	}
 
-	// Ensure every binding in modScope is placed in stash (including anything dynamically added)
+	// Ensure every binding in modScope is placed in stash
 	for _, b := range modScope.bindings {
 		b.inStash = true
 	}
@@ -572,8 +603,9 @@ type moduleInstance struct {
 	dfsAncestorIndex int
 	evalError        error
 
-	env       *stash
-	namespace *Object
+	resolvedDeps map[string]*moduleInstance
+	env          *stash
+	namespace    *Object
 }
 
 // SetModuleResolver configures the host callback used to resolve imported module specifiers.
@@ -581,13 +613,23 @@ func (r *Runtime) SetModuleResolver(resolver ModuleResolver) {
 	r.moduleResolver = resolver
 }
 
+// DeleteModule removes a compiled ModuleProgram's instance state from this Runtime,
+// allowing long-lived runtimes to reclaim memory for modules that are no longer needed.
+func (r *Runtime) DeleteModule(mp *ModuleProgram) {
+	if r.moduleInstances != nil {
+		delete(r.moduleInstances, mp)
+	}
+}
+
 // RunModuleString parses, compiles, links, and evaluates an ECMAScript module,
 // returning its Module Namespace exotic object.
+// The ephemeral entry ModuleProgram is not retained in the Runtime after execution.
 func (r *Runtime) RunModuleString(name, src string) (*Object, error) {
 	mp, err := CompileModule(name, src, r.parserOptions...)
 	if err != nil {
 		return nil, r.wrapCompilerError(err)
 	}
+	defer r.DeleteModule(mp)
 	return r.RunModule(mp)
 }
 
@@ -598,13 +640,20 @@ func (r *Runtime) RunModule(mp *ModuleProgram) (*Object, error) {
 	if err := r.linkModule(inst); err != nil {
 		return nil, err
 	}
-	if err := r.evaluateModule(inst); err != nil {
+	err := r.evaluateModule(inst)
+	if len(r.vm.callStack) == 0 {
+		if _, isUncatchable := err.(uncatchableException); !isUncatchable {
+			r.leave()
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
-	return r.getModuleNamespace(inst), nil
+	return r.getModuleNamespace(inst)
 }
 
-// GetModuleNamespace returns the Module Namespace exotic object for a linked module.
+// GetModuleNamespace returns the Module Namespace exotic object for a module,
+// linking the module first if it has not yet been linked.
 func (r *Runtime) GetModuleNamespace(mp *ModuleProgram) (*Object, error) {
 	inst := r.getModuleInstance(mp)
 	if inst.status == moduleUnlinked {
@@ -612,7 +661,7 @@ func (r *Runtime) GetModuleNamespace(mp *ModuleProgram) (*Object, error) {
 			return nil, err
 		}
 	}
-	return r.getModuleNamespace(inst), nil
+	return r.getModuleNamespace(inst)
 }
 
 func (r *Runtime) getModuleInstance(mp *ModuleProgram) *moduleInstance {
@@ -632,17 +681,27 @@ func (r *Runtime) getModuleInstance(mp *ModuleProgram) *moduleInstance {
 }
 
 func (r *Runtime) resolveImportedModule(referrer *moduleInstance, specifier string) (*moduleInstance, error) {
+	if referrer.resolvedDeps != nil {
+		if cached, ok := referrer.resolvedDeps[specifier]; ok {
+			return cached, nil
+		}
+	}
 	if r.moduleResolver == nil {
 		return nil, &Exception{val: r.newSyntaxError(fmt.Sprintf("No module resolver configured to resolve '%s'", specifier))}
 	}
 	mp, err := r.moduleResolver(referrer.prg.name, specifier)
 	if err != nil {
-		return nil, err
+		return nil, r.wrapCompilerError(err)
 	}
 	if mp == nil {
 		return nil, &Exception{val: r.newSyntaxError(fmt.Sprintf("Module '%s' not found", specifier))}
 	}
-	return r.getModuleInstance(mp), nil
+	inst := r.getModuleInstance(mp)
+	if referrer.resolvedDeps == nil {
+		referrer.resolvedDeps = make(map[string]*moduleInstance)
+	}
+	referrer.resolvedDeps[specifier] = inst
+	return inst, nil
 }
 
 // linkModule implements ECMA-262 15.2.1.16.4 Link() / Instantiate()
@@ -651,20 +710,29 @@ func (r *Runtime) linkModule(m *moduleInstance) error {
 		return nil
 	}
 	var stack []*moduleInstance
-	_, err := r.innerModuleLinking(m, &stack, 0)
-	if err != nil {
-		for _, mod := range stack {
-			if mod.status == moduleLinking {
-				mod.status = moduleUnlinked
-				mod.env = nil
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			for _, mod := range stack {
+				if mod.status == moduleLinking {
+					mod.status = moduleUnlinked
+					mod.env = nil
+					mod.resolvedDeps = nil
+					mod.namespace = nil
+				}
+			}
+			if m.status == moduleLinking {
+				m.status = moduleUnlinked
+				m.env = nil
+				m.resolvedDeps = nil
+				m.namespace = nil
 			}
 		}
-		if m.status == moduleLinking {
-			m.status = moduleUnlinked
-			m.env = nil
-		}
+	}()
+	if _, err := r.innerModuleLinking(m, &stack, 0); err != nil {
 		return err
 	}
+	succeeded = true
 	return nil
 }
 
@@ -724,6 +792,7 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 			return r.wrapCompilerError(&CompilerSyntaxError{
 				CompilerError: CompilerError{
 					File:    m.prg.prg.src,
+					Offset:  ee.offset,
 					Message: fmt.Sprintf("The requested module '%s' does not provide an export named '%s'", ee.moduleRequest, ee.importName),
 				},
 			})
@@ -732,6 +801,7 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 			return r.wrapCompilerError(&CompilerSyntaxError{
 				CompilerError: CompilerError{
 					File:    m.prg.prg.src,
+					Offset:  ee.offset,
 					Message: fmt.Sprintf("Ambiguous export '%s' from module '%s'", ee.importName, ee.moduleRequest),
 				},
 			})
@@ -749,7 +819,10 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 		}
 		localSlot := m.prg.localSlotMap[ie.localName]
 		if ie.isNamespace {
-			ns := r.getModuleNamespace(importedMod)
+			ns, err := r.getModuleNamespace(importedMod)
+			if err != nil {
+				return err
+			}
 			env.values[localSlot] = ns
 		} else {
 			res, err := importedMod.resolveExport(ie.importName, nil)
@@ -760,6 +833,7 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 				return r.wrapCompilerError(&CompilerSyntaxError{
 					CompilerError: CompilerError{
 						File:    m.prg.prg.src,
+						Offset:  ie.offset,
 						Message: fmt.Sprintf("The requested module '%s' does not provide an export named '%s'", ie.moduleRequest, ie.importName),
 					},
 				})
@@ -768,29 +842,26 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 				return r.wrapCompilerError(&CompilerSyntaxError{
 					CompilerError: CompilerError{
 						File:    m.prg.prg.src,
+						Offset:  ie.offset,
 						Message: fmt.Sprintf("Ambiguous export '%s' from module '%s'", ie.importName, ie.moduleRequest),
 					},
 				})
 			}
+			if env.indirect == nil {
+				env.indirect = make([]*indirectBinding, len(env.values))
+			}
 			if res.bindingName == "*namespace*" {
 				// `import { ns } from "reexporter"` where reexporter did `export * as ns from "target"`
-				ns := r.getModuleNamespace(res.module)
-				if env.indirect == nil {
-					env.indirect = make(map[uint32]*indirectBinding)
+				ns, err := r.getModuleNamespace(res.module)
+				if err != nil {
+					return err
 				}
-				// Create a tiny synthetic stash holding the namespace object
 				nsStash := &stash{values: []Value{ns}}
 				env.indirect[localSlot] = &indirectBinding{stash: nsStash, idx: 0}
 			} else {
-				// Ensure target module's env exists (in cyclic linking, target might be earlier on stack so env not created yet!)
-				if res.module.env == nil {
-					// Pre-allocate target's env stash so indirect pointer points to the exact slice header
-					res.module.ensureEnvAllocated()
-				}
+				// Ensure target module's env exists (in cyclic linking, target may still be on stack)
+				res.module.ensureEnvAllocated()
 				targetSlot := res.module.prg.localSlotMap[res.bindingName]
-				if env.indirect == nil {
-					env.indirect = make(map[uint32]*indirectBinding)
-				}
 				env.indirect[localSlot] = &indirectBinding{
 					stash: res.module.env,
 					idx:   targetSlot,
@@ -800,7 +871,7 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 		}
 	}
 
-	// Step 4: Initialize hoisted top-level function declarations (PC 0 .. halt)
+	// Step 4: Initialize hoisted top-level function declarations (PC 0 .. moduleHalt)
 	if m.prg.bodyStartPC > 1 {
 		if err := r.runModuleCode(m, 0); err != nil {
 			return err
@@ -825,7 +896,6 @@ func (m *moduleInstance) ensureEnvAllocated() {
 	}
 }
 
-// Re-use pre-allocated env if initializeModuleEnvironment is called on a module in a cycle
 func (r *Runtime) prepareModuleEnv(m *moduleInstance) *stash {
 	m.ensureEnvAllocated()
 	return m.env
@@ -836,15 +906,18 @@ type resolvePair struct {
 	name unistring.String
 }
 
-// resolveExport implements ECMA-262 15.2.1.16.3 ResolveExport(exportName, resolveSet)
-func (m *moduleInstance) resolveExport(exportName unistring.String, resolveSet []resolvePair) (*resolvedExport, error) {
-	for _, p := range resolveSet {
-		if p.mod == m && p.name == exportName {
-			// Circular import request
-			return nil, nil
-		}
+// resolveExport implements ECMA-262 15.2.1.16.3 ResolveExport(exportName, resolveSet).
+// resolveSet is shared across recursive calls per the specification to prevent
+// infinite recursion on cycles and exponential blowup on diamond export-* graphs.
+func (m *moduleInstance) resolveExport(exportName unistring.String, resolveSet map[resolvePair]struct{}) (*resolvedExport, error) {
+	if resolveSet == nil {
+		resolveSet = make(map[resolvePair]struct{})
 	}
-	resolveSet = append(resolveSet, resolvePair{mod: m, name: exportName})
+	key := resolvePair{mod: m, name: exportName}
+	if _, seen := resolveSet[key]; seen {
+		return nil, nil
+	}
+	resolveSet[key] = struct{}{}
 
 	for _, e := range m.prg.localExportEntries {
 		if e.exportName == exportName {
@@ -937,25 +1010,48 @@ func (m *moduleInstance) getExportedNames(exportStarSet map[*moduleInstance]bool
 }
 
 // evaluateModule implements ECMA-262 15.2.1.16.5 Evaluate()
-func (r *Runtime) evaluateModule(m *moduleInstance) error {
+func (r *Runtime) evaluateModule(m *moduleInstance) (retErr error) {
 	if m.status == moduleEvaluated {
 		return m.evalError
 	}
+	if m.status != moduleLinked {
+		return fmt.Errorf("module '%s' is not linked", m.prg.name)
+	}
 	var stack []*moduleInstance
-	_, err := r.innerModuleEvaluation(m, &stack, 0)
-	if err != nil {
-		for _, mod := range stack {
-			if mod.status == moduleEvaluating {
-				mod.status = moduleEvaluated
-				mod.evalError = err
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			// If evaluation failed with a catchable JS exception, record evalError per ECMA-262.
+			// If evaluation aborted due to an uncatchable host error (e.g. InterruptedError)
+			// or a Go panic, revert evaluating modules back to moduleLinked so they are not
+			// permanently poisoned in this runtime.
+			_, isUncatchable := retErr.(uncatchableException)
+			recordErr := retErr != nil && !isUncatchable
+			for _, mod := range stack {
+				if mod.status == moduleEvaluating {
+					if recordErr {
+						mod.status = moduleEvaluated
+						mod.evalError = retErr
+					} else {
+						mod.status = moduleLinked
+					}
+				}
+			}
+			if m.status == moduleEvaluating {
+				if recordErr {
+					m.status = moduleEvaluated
+					m.evalError = retErr
+				} else {
+					m.status = moduleLinked
+				}
 			}
 		}
-		if m.status != moduleEvaluated {
-			m.status = moduleEvaluated
-			m.evalError = err
-		}
-		return err
+	}()
+	if _, err := r.innerModuleEvaluation(m, &stack, 0); err != nil {
+		retErr = err
+		return retErr
 	}
+	succeeded = true
 	return nil
 }
 
@@ -968,6 +1064,9 @@ func (r *Runtime) innerModuleEvaluation(m *moduleInstance, stack *[]*moduleInsta
 	}
 	if m.status == moduleEvaluating {
 		return index, nil
+	}
+	if m.status != moduleLinked || m.env == nil {
+		return index, fmt.Errorf("module '%s' is not linked", m.prg.name)
 	}
 
 	m.status = moduleEvaluating
@@ -1062,7 +1161,6 @@ func (r *Runtime) runModuleCode(m *moduleInstance, startPC int) (err error) {
 	} else {
 		vm.prg = nil
 		vm.sb = -1
-		r.leave()
 	}
 	return err
 }
@@ -1073,20 +1171,20 @@ func compareUTF16(a, b unistring.String) int {
 	return sa.CompareTo(sb)
 }
 
-func (r *Runtime) getModuleNamespace(m *moduleInstance) *Object {
+func (r *Runtime) getModuleNamespace(m *moduleInstance) (*Object, error) {
 	if m.namespace != nil {
-		return m.namespace
+		return m.namespace, nil
 	}
 	exportedNames, err := m.getExportedNames(nil)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 	var unambiguous []unistring.String
 	resolved := make(map[unistring.String]*resolvedExport)
 	for _, name := range exportedNames {
 		res, err := m.resolveExport(name, nil)
 		if err != nil {
-			panic(err)
+			return nil, err
 		}
 		if res != nil && res != ambiguousExport {
 			unambiguous = append(unambiguous, name)
@@ -1097,5 +1195,13 @@ func (r *Runtime) getModuleNamespace(m *moduleInstance) *Object {
 		return compareUTF16(unambiguous[i], unambiguous[j]) < 0
 	})
 	m.namespace = r.newModuleNamespaceObject(m, unambiguous, resolved)
-	return m.namespace
+	for _, res := range resolved {
+		if res.bindingName == "*namespace*" && res.module != m {
+			if _, err := r.getModuleNamespace(res.module); err != nil {
+				m.namespace = nil
+				return nil, err
+			}
+		}
+	}
+	return m.namespace, nil
 }

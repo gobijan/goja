@@ -34,9 +34,12 @@ func validateUnicodeRegExp(pattern string) error {
 	return nil
 }
 
+const maxUnicodeRegExpDepth = 10000
+
 type unicodeRegexpValidator struct {
 	s               string
 	pos             int
+	depth           int
 	captureCount    int
 	groupNames      map[string]struct{}
 	decimalBackrefs []int
@@ -210,6 +213,12 @@ func (p *unicodeRegexpValidator) readDecimalDigits() (uint64, bool) {
 }
 
 func (p *unicodeRegexpValidator) parseGroup() (isAssertion bool, err error) {
+	p.depth++
+	if p.depth > maxUnicodeRegExpDepth {
+		return false, fmt.Errorf("maximum nesting depth exceeded in unicode RegExp")
+	}
+	defer func() { p.depth-- }()
+
 	p.pos++ // skip '('
 	if p.pos >= len(p.s) {
 		return false, fmt.Errorf("unterminated group")
@@ -225,6 +234,34 @@ func (p *unicodeRegexpValidator) parseGroup() (isAssertion bool, err error) {
 		case '=', '!':
 			p.pos++
 			isAssertion = true
+		case 'i', 'm', 's', '-':
+			// ES2025 RegExp modifiers: (?ims-ims:...)
+			seenDash := false
+			foundColon := false
+			for p.pos < len(p.s) {
+				ch := p.s[p.pos]
+				if ch == ':' {
+					p.pos++
+					foundColon = true
+					break
+				}
+				if ch == '-' {
+					if seenDash {
+						return false, fmt.Errorf("invalid group modifier")
+					}
+					seenDash = true
+					p.pos++
+					continue
+				}
+				if ch == 'i' || ch == 'm' || ch == 's' {
+					p.pos++
+					continue
+				}
+				return false, fmt.Errorf("invalid group modifier")
+			}
+			if !foundColon {
+				return false, fmt.Errorf("unterminated group modifier")
+			}
 		case '<':
 			p.pos++
 			if p.pos >= len(p.s) {
@@ -237,9 +274,6 @@ func (p *unicodeRegexpValidator) parseGroup() (isAssertion bool, err error) {
 				name, err := p.parseGroupName()
 				if err != nil {
 					return false, err
-				}
-				if _, dup := p.groupNames[name]; dup {
-					return false, fmt.Errorf("duplicate capture group name %q", name)
 				}
 				p.groupNames[name] = struct{}{}
 				p.captureCount++

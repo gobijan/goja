@@ -39,8 +39,8 @@ var (
 		"test/built-ins/Date/prototype/toISOString/15.9.5.43-0-10.js": true,
 
 		// async generator
-		"test/language/module-code/export-default-asyncgenerator-declaration-binding.js": true,
-		"test/language/expressions/optional-chaining/member-expression.js":              true,
+		"test/language/module-code/export-default-asyncgenerator-declaration-binding.js":                                                              true,
+		"test/language/expressions/optional-chaining/member-expression.js":                                                                            true,
 		"test/language/expressions/class/elements/same-line-async-method-rs-static-async-generator-method-privatename-identifier-alt.js":              true,
 		"test/language/expressions/class/elements/same-line-async-method-rs-static-async-generator-method-privatename-identifier.js":                  true,
 		"test/language/destructuring/binding/syntax/destructuring-object-parameters-function-arguments-length.js":                                     true,
@@ -680,7 +680,7 @@ func (ctx *tc39TestCtx) runTC39Module(name, src string, includes []string, vm *R
 		}
 		dep, compErr := CompileModule(resolved, string(b))
 		if compErr != nil {
-			return nil, vm.wrapCompilerError(compErr)
+			return nil, compErr
 		}
 		modCache[resolved] = dep
 		return dep, nil
@@ -694,6 +694,9 @@ func (ctx *tc39TestCtx) runTC39Module(name, src string, includes []string, vm *R
 
 	phase = "runtime"
 	err = vm.evaluateModule(inst)
+	if _, isUncatchable := err.(uncatchableException); !isUncatchable {
+		vm.leave()
+	}
 	return
 }
 
