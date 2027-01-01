@@ -4490,6 +4490,20 @@ func (n *newGeneratorFunc) exec(vm *vm) {
 	vm.pc++
 }
 
+type newAsyncGeneratorFunc struct {
+	newFunc
+}
+
+func (n *newAsyncGeneratorFunc) exec(vm *vm) {
+	obj := vm.r.newAsyncGeneratorFunc(n.name, n.length, n.strict)
+	obj.prg = n.prg
+	obj.stash = vm.stash
+	obj.privEnv = vm.privEnv
+	obj.src = n.source
+	vm.push(obj.val)
+	vm.pc++
+}
+
 type newMethod struct {
 	newFunc
 	homeObjOffset uint32
@@ -4526,6 +4540,15 @@ type newGeneratorMethod struct {
 
 func (n *newGeneratorMethod) exec(vm *vm) {
 	obj := vm.r.newGeneratorMethod(n.name, n.length, n.strict)
+	n._exec(vm, &obj.methodFuncObject)
+}
+
+type newAsyncGeneratorMethod struct {
+	newMethod
+}
+
+func (n *newAsyncGeneratorMethod) exec(vm *vm) {
+	obj := vm.r.newAsyncGeneratorMethod(n.name, n.length, n.strict)
 	n._exec(vm, &obj.methodFuncObject)
 }
 

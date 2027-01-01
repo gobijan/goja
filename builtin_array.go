@@ -1746,9 +1746,338 @@ func (r *Runtime) getArray() *Object {
 	return ret
 }
 
+func (r *Runtime) array_fromAsync(call FunctionCall) Value {
+	cap := r.newPromiseCapability(r.getPromise())
+
+	var mapFn func(FunctionCall) Value
+	var thisArg Value
+	var usingAsyncIterator, usingSyncIterator func(FunctionCall) Value
+	var ctor func(args []Value, newTarget *Object) *Object
+	items := call.Argument(0)
+
+	ex := r.vm.try(func() {
+		if mapFnArg := call.Argument(1); mapFnArg != _undefined {
+			if mapFnObj, ok := mapFnArg.(*Object); ok {
+				if fn, ok := mapFnObj.self.assertCallable(); ok {
+					mapFn = fn
+				}
+			}
+			if mapFn == nil {
+				panic(r.NewTypeError("%s is not a function", mapFnArg))
+			}
+		}
+		thisArg = call.Argument(2)
+
+		usingAsyncIterator = toMethod(r.getV(items, SymAsyncIterator))
+		if usingAsyncIterator == nil {
+			usingSyncIterator = toMethod(r.getV(items, SymIterator))
+		}
+
+		if o, ok := call.This.(*Object); ok {
+			ctor = o.self.assertConstructor()
+		}
+	})
+	if ex != nil {
+		cap.reject(ex.val)
+		return cap.promise
+	}
+
+	if usingAsyncIterator != nil || usingSyncIterator != nil {
+		var arr *Object
+		var iter *iteratorRecord
+		ex := r.vm.try(func() {
+			if ctor != nil {
+				arr = ctor([]Value{}, nil)
+			} else {
+				arr = r.newArrayValues(nil)
+			}
+			if usingAsyncIterator != nil {
+				iter = r.getIterator(items, usingAsyncIterator)
+			} else {
+				iter = r.createAsyncFromSyncIterator(r.getIterator(items, usingSyncIterator))
+			}
+		})
+		if ex != nil {
+			cap.reject(ex.val)
+			return cap.promise
+		}
+
+		closeAndReject := func(reason Value) {
+			var retPromise Value
+			var hasRet bool
+			_ = r.vm.try(func() {
+				if method := toMethod(iter.iterator.self.getStr("return", nil)); method != nil {
+					hasRet = true
+					retPromise = method(FunctionCall{This: iter.iterator})
+				}
+			})
+			if !hasRet {
+				cap.reject(reason)
+				return
+			}
+			var p *Object
+			if pEx := r.vm.try(func() {
+				p = r.promiseResolve(r.getPromise(), retPromise)
+			}); pEx != nil {
+				cap.reject(reason)
+				return
+			}
+			p.self.(*Promise).addReactions(
+				&promiseReaction{
+					typ: promiseReactionFulfill,
+					handler: &jobCallback{callback: func(FunctionCall) Value {
+						cap.reject(reason)
+						return _undefined
+					}},
+				},
+				&promiseReaction{
+					typ: promiseReactionReject,
+					handler: &jobCallback{callback: func(FunctionCall) Value {
+						cap.reject(reason)
+						return _undefined
+					}},
+				},
+			)
+		}
+
+		var k int64
+		var step func()
+		step = func() {
+			if k >= maxInt {
+				closeAndReject(r.NewTypeError("Array.fromAsync exceeded maximum length"))
+				return
+			}
+			var nextRaw Value
+			if stepEx := r.vm.try(func() {
+				if iter.next == nil {
+					panic(r.NewTypeError("iterator.next is not a function"))
+				}
+				nextRaw = iter.next(FunctionCall{This: iter.iterator})
+			}); stepEx != nil {
+				cap.reject(stepEx.val)
+				return
+			}
+			var nextPromise *Object
+			if stepEx := r.vm.try(func() {
+				nextPromise = r.promiseResolve(r.getPromise(), nextRaw)
+			}); stepEx != nil {
+				cap.reject(stepEx.val)
+				return
+			}
+			nextPromise.self.(*Promise).addReactions(
+				&promiseReaction{
+					typ: promiseReactionFulfill,
+					handler: &jobCallback{callback: func(call FunctionCall) Value {
+						resVal := call.Argument(0)
+						var done bool
+						var nextVal Value
+						if stepEx := r.vm.try(func() {
+							resObj, ok := resVal.(*Object)
+							if !ok {
+								panic(r.NewTypeError("Iterator result %s is not an object", resVal))
+							}
+							done = iteratorComplete(resObj)
+							if !done {
+								nextVal = iteratorValue(resObj)
+							}
+						}); stepEx != nil {
+							cap.reject(stepEx.val)
+							return _undefined
+						}
+						if done {
+							if setEx := r.vm.try(func() {
+								arr.self.setOwnStr("length", intToValue(k), true)
+							}); setEx != nil {
+								cap.reject(setEx.val)
+								return _undefined
+							}
+							cap.resolve(arr)
+							return _undefined
+						}
+						if mapFn != nil {
+							var mapped Value
+							if mapEx := r.vm.try(func() {
+								mapped = nilSafe(mapFn(FunctionCall{This: thisArg, Arguments: []Value{nextVal, intToValue(k)}}))
+							}); mapEx != nil {
+								closeAndReject(mapEx.val)
+								return _undefined
+							}
+							var mappedPromise *Object
+							if mapEx := r.vm.try(func() {
+								mappedPromise = r.promiseResolve(r.getPromise(), mapped)
+							}); mapEx != nil {
+								closeAndReject(mapEx.val)
+								return _undefined
+							}
+							mappedPromise.self.(*Promise).addReactions(
+								&promiseReaction{
+									typ: promiseReactionFulfill,
+									handler: &jobCallback{callback: func(call FunctionCall) Value {
+										if defEx := r.vm.try(func() {
+											createDataPropertyOrThrow(arr, intToValue(k), call.Argument(0))
+										}); defEx != nil {
+											closeAndReject(defEx.val)
+											return _undefined
+										}
+										k++
+										step()
+										return _undefined
+									}},
+								},
+								&promiseReaction{
+									typ: promiseReactionReject,
+									handler: &jobCallback{callback: func(call FunctionCall) Value {
+										closeAndReject(call.Argument(0))
+										return _undefined
+									}},
+								},
+							)
+							return _undefined
+						}
+						if defEx := r.vm.try(func() {
+							createDataPropertyOrThrow(arr, intToValue(k), nextVal)
+						}); defEx != nil {
+							closeAndReject(defEx.val)
+							return _undefined
+						}
+						k++
+						step()
+						return _undefined
+					}},
+				},
+				&promiseReaction{
+					typ: promiseReactionReject,
+					handler: &jobCallback{callback: func(call FunctionCall) Value {
+						cap.reject(call.Argument(0))
+						return _undefined
+					}},
+				},
+			)
+		}
+		step()
+		return cap.promise
+	}
+
+	// Array-like path
+	var arrayLike *Object
+	var length int64
+	var arr *Object
+	if ex := r.vm.try(func() {
+		arrayLike = items.ToObject(r)
+		length = toLength(arrayLike.self.getStr("length", nil))
+		if ctor != nil {
+			arr = ctor([]Value{intToValue(length)}, nil)
+		} else {
+			if length > math.MaxUint32 {
+				panic(r.newError(r.getRangeError(), "Invalid array length"))
+			}
+			arr = r.newArrayValues(nil)
+		}
+	}); ex != nil {
+		cap.reject(ex.val)
+		return cap.promise
+	}
+
+	var k int64
+	var stepArrayLike func()
+	stepArrayLike = func() {
+		if k >= length {
+			if setEx := r.vm.try(func() {
+				arr.self.setOwnStr("length", intToValue(length), true)
+			}); setEx != nil {
+				cap.reject(setEx.val)
+				return
+			}
+			cap.resolve(arr)
+			return
+		}
+		var raw Value
+		if getEx := r.vm.try(func() {
+			raw = nilSafe(arrayLike.self.getIdx(valueInt(k), nil))
+		}); getEx != nil {
+			cap.reject(getEx.val)
+			return
+		}
+		var valPromise *Object
+		if pEx := r.vm.try(func() {
+			valPromise = r.promiseResolve(r.getPromise(), raw)
+		}); pEx != nil {
+			cap.reject(pEx.val)
+			return
+		}
+		valPromise.self.(*Promise).addReactions(
+			&promiseReaction{
+				typ: promiseReactionFulfill,
+				handler: &jobCallback{callback: func(call FunctionCall) Value {
+					awaitedVal := call.Argument(0)
+					if mapFn != nil {
+						var mapped Value
+						if mapEx := r.vm.try(func() {
+							mapped = nilSafe(mapFn(FunctionCall{This: thisArg, Arguments: []Value{awaitedVal, intToValue(k)}}))
+						}); mapEx != nil {
+							cap.reject(mapEx.val)
+							return _undefined
+						}
+						var mappedPromise *Object
+						if mapEx := r.vm.try(func() {
+							mappedPromise = r.promiseResolve(r.getPromise(), mapped)
+						}); mapEx != nil {
+							cap.reject(mapEx.val)
+							return _undefined
+						}
+						mappedPromise.self.(*Promise).addReactions(
+							&promiseReaction{
+								typ: promiseReactionFulfill,
+								handler: &jobCallback{callback: func(call FunctionCall) Value {
+									if defEx := r.vm.try(func() {
+										createDataPropertyOrThrow(arr, intToValue(k), call.Argument(0))
+									}); defEx != nil {
+										cap.reject(defEx.val)
+										return _undefined
+									}
+									k++
+									stepArrayLike()
+									return _undefined
+								}},
+							},
+							&promiseReaction{
+								typ: promiseReactionReject,
+								handler: &jobCallback{callback: func(call FunctionCall) Value {
+									cap.reject(call.Argument(0))
+									return _undefined
+								}},
+							},
+						)
+						return _undefined
+					}
+					if defEx := r.vm.try(func() {
+						createDataPropertyOrThrow(arr, intToValue(k), awaitedVal)
+					}); defEx != nil {
+						cap.reject(defEx.val)
+						return _undefined
+					}
+					k++
+					stepArrayLike()
+					return _undefined
+				}},
+			},
+			&promiseReaction{
+				typ: promiseReactionReject,
+				handler: &jobCallback{callback: func(call FunctionCall) Value {
+					cap.reject(call.Argument(0))
+					return _undefined
+				}},
+			},
+		)
+	}
+	stepArrayLike()
+	return cap.promise
+}
+
 func (r *Runtime) createArray(val *Object) objectImpl {
 	o := r.newNativeFuncConstructObj(val, r.builtin_newArray, "Array", r.getArrayPrototype(), 1)
 	o._putProp("from", r.newNativeFunc(r.array_from, "from", 1), true, false, true)
+	o._putProp("fromAsync", r.newNativeFunc(r.array_fromAsync, "fromAsync", 1), true, false, true)
 	o._putProp("isArray", r.newNativeFunc(r.array_isArray, "isArray", 1), true, false, true)
 	o._putProp("of", r.newNativeFunc(r.array_of, "of", 0), true, false, true)
 	r.putSpeciesReturnThis(o)

@@ -82,6 +82,10 @@ func (r *Runtime) builtin_generatorFunction(args []Value, proto *Object) *Object
 	return r.functionCtor(args, proto, false, true)
 }
 
+func (r *Runtime) builtin_asyncGeneratorFunction(args []Value, proto *Object) *Object {
+	return r.functionCtor(args, proto, true, true)
+}
+
 func (r *Runtime) functionproto_toString(call FunctionCall) Value {
 	obj := r.toObject(call.This)
 	switch f := obj.self.(type) {
@@ -343,7 +347,7 @@ func (r *Runtime) getAsyncFunctionPrototype() *Object {
 
 func (r *Runtime) createAsyncFunction(val *Object) objectImpl {
 	o := r.newNativeFuncConstructObj(val, r.builtin_asyncFunction, "AsyncFunction", r.getAsyncFunctionPrototype(), 1)
-
+	o.prototype = r.getFunction()
 	return o
 }
 
@@ -406,6 +410,7 @@ func (r *Runtime) getGeneratorFunctionPrototype() *Object {
 
 func (r *Runtime) createGeneratorFunction(val *Object) objectImpl {
 	o := r.newNativeFuncConstructObj(val, r.builtin_generatorFunction, "GeneratorFunction", r.getGeneratorFunctionPrototype(), 1)
+	o.prototype = r.getFunction()
 	return o
 }
 
@@ -443,6 +448,79 @@ func (r *Runtime) getGeneratorPrototype() *Object {
 		o = &Object{runtime: r}
 		r.global.GeneratorPrototype = o
 		o.self = r.createGeneratorProto(o)
+	}
+	return o
+}
+
+func (r *Runtime) getAsyncIteratorPrototype() *Object {
+	var o *Object
+	if o = r.global.AsyncIteratorPrototype; o == nil {
+		o = &Object{runtime: r}
+		r.global.AsyncIteratorPrototype = o
+		bo := newBaseObjectObj(o, r.global.ObjectPrototype, classObject)
+		bo._putSym(SymAsyncIterator, valueProp(r.newNativeFunc(func(call FunctionCall) Value {
+			return call.This
+		}, "[Symbol.asyncIterator]", 0), true, false, true))
+		o.self = bo
+	}
+	return o
+}
+
+func (r *Runtime) createAsyncGeneratorFunctionProto(val *Object) objectImpl {
+	o := newBaseObjectObj(val, r.getFunctionPrototype(), classObject)
+
+	o._putProp("constructor", r.getAsyncGeneratorFunction(), false, false, true)
+	o._putProp("prototype", r.getAsyncGeneratorPrototype(), false, false, true)
+	o._putSym(SymToStringTag, valueProp(asciiString(classAsyncGeneratorFunction), false, false, true))
+
+	return o
+}
+
+func (r *Runtime) getAsyncGeneratorFunctionPrototype() *Object {
+	var o *Object
+	if o = r.global.AsyncGeneratorFunctionPrototype; o == nil {
+		o = &Object{runtime: r}
+		r.global.AsyncGeneratorFunctionPrototype = o
+		o.self = r.createAsyncGeneratorFunctionProto(o)
+	}
+	return o
+}
+
+func (r *Runtime) createAsyncGeneratorFunction(val *Object) objectImpl {
+	o := r.newNativeFuncConstructObj(val, r.builtin_asyncGeneratorFunction, "AsyncGeneratorFunction", r.getAsyncGeneratorFunctionPrototype(), 1)
+	o.prototype = r.getFunction()
+	return o
+}
+
+func (r *Runtime) getAsyncGeneratorFunction() *Object {
+	var o *Object
+	if o = r.global.AsyncGeneratorFunction; o == nil {
+		o = &Object{runtime: r}
+		r.global.AsyncGeneratorFunction = o
+		o.self = r.createAsyncGeneratorFunction(o)
+	}
+	return o
+}
+
+func (r *Runtime) createAsyncGeneratorProto(val *Object) objectImpl {
+	o := newBaseObjectObj(val, r.getAsyncIteratorPrototype(), classObject)
+
+	o._putProp("constructor", r.getAsyncGeneratorFunctionPrototype(), false, false, true)
+	o._putProp("next", r.newNativeFunc(r.builtin_asyncgenproto_next, "next", 1), true, false, true)
+	o._putProp("return", r.newNativeFunc(r.builtin_asyncgenproto_return, "return", 1), true, false, true)
+	o._putProp("throw", r.newNativeFunc(r.builtin_asyncgenproto_throw, "throw", 1), true, false, true)
+
+	o._putSym(SymToStringTag, valueProp(asciiString(classAsyncGenerator), false, false, true))
+
+	return o
+}
+
+func (r *Runtime) getAsyncGeneratorPrototype() *Object {
+	var o *Object
+	if o = r.global.AsyncGeneratorPrototype; o == nil {
+		o = &Object{runtime: r}
+		r.global.AsyncGeneratorPrototype = o
+		o.self = r.createAsyncGeneratorProto(o)
 	}
 	return o
 }

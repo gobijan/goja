@@ -802,6 +802,9 @@ func (c *compiler) compileReturnStatement(v *ast.ReturnStatement) {
 	}
 	if v.Argument != nil {
 		c.emitExpr(c.compileExpression(v.Argument), true)
+		if s := c.scope.nearestFunction(); s != nil && s.isAsyncGenerator {
+			c.emit(await)
+		}
 	} else {
 		c.emit(loadUndef)
 	}

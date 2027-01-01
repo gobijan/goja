@@ -311,6 +311,8 @@ type scope struct {
 
 	// function type. If not funcNone, this is a function or a top-level lexical environment
 	funcType funcType
+	// true for async generator functions (return Expression awaits exprValue)
+	isAsyncGenerator bool
 
 	// in strict mode
 	strict bool

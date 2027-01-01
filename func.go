@@ -87,6 +87,10 @@ type generatorFuncObject struct {
 	baseJsFuncObject
 }
 
+type asyncGeneratorFuncObject struct {
+	baseJsFuncObject
+}
+
 type asyncFuncObject struct {
 	baseJsFuncObject
 }
@@ -108,6 +112,10 @@ type methodFuncObject struct {
 }
 
 type generatorMethodFuncObject struct {
+	methodFuncObject
+}
+
+type asyncGeneratorMethodFuncObject struct {
 	methodFuncObject
 }
 
