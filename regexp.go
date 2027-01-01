@@ -399,7 +399,10 @@ func (r *Runtime) createRegexpGroupsObj(valueArray []Value, groupNames []string)
 			} else if groups == nil {
 				groups = r.newBaseObject(nil, classObject)
 			}
-			groups.setOwnStr(unistring.NewFromString(name), valueArray[index], false)
+			key := unistring.NewFromString(name)
+			if valueArray[index] != _undefined || !groups.hasOwnPropertyStr(key) {
+				groups.setOwnStr(key, valueArray[index], false)
+			}
 		}
 	}
 	if groups != nil {
@@ -415,7 +418,10 @@ func createRegexpGroupsMap(result regexpResult) (groups map[unistring.String]int
 			if group := result.groups[i]; group != "" {
 				idx := i * 2
 				if idx < len(result.indexes)-1 {
-					groups[unistring.NewFromString(group)] = idx
+					key := unistring.NewFromString(group)
+					if _, exists := groups[key]; !exists || result.indexes[idx] >= 0 {
+						groups[key] = idx
+					}
 				}
 			}
 		}

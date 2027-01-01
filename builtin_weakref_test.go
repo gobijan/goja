@@ -271,3 +271,91 @@ func TestWeakRefDerefDedupKeptAlive(t *testing.T) {
 		t.Fatalf("expected keptAlive to have 1 deduplicated entry, got %d", maxKept)
 	}
 }
+
+func TestFinalizationRegistryUnregisterAfterCollectBeforeDrain(t *testing.T) {
+	vm := New()
+	_, err := vm.RunString(`
+		var called = false;
+		var token = {};
+		var fr = new FinalizationRegistry(() => { called = true; });
+		(function() {
+			let target = {};
+			fr.register(target, "held", token);
+		})();
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for Go GC to run finRegOnCollect without entering leave() yet.
+	frObj := vm.Get("fr").ToObject(vm).self.(*finalizationRegistryObject)
+	collected := false
+	for i := 0; i < 50; i++ {
+		runtime.GC()
+		frObj.state.mu.Lock()
+		n := len(frObj.state.pendingIDs)
+		frObj.state.mu.Unlock()
+		if n > 0 {
+			collected = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !collected {
+		t.Fatal("expected target to be collected before unregister")
+	}
+
+	// Now unregister inside JS before drain runs: must return true and suppress callback.
+	v, err := vm.RunString(`fr.unregister(token)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v.ToBoolean() {
+		t.Fatal("expected unregister() to return true after GC collection before drain")
+	}
+	if vm.Get("called").ToBoolean() {
+		t.Fatal("expected unregistered callback not to be invoked")
+	}
+}
+
+func TestFinalizationRegistryWellKnownSymbolAndReentrantLeave(t *testing.T) {
+	vm := New()
+	vm.Set("runNested", func() {
+		if _, err := vm.RunString(`1 + 1`); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	_, err := vm.RunString(`
+		// Well-known symbols are valid targets and unregister cleanly
+		const fr = new FinalizationRegistry(() => {});
+		const tok = {};
+		fr.register(Symbol.iterator, "iter", tok);
+		if (!fr.unregister(tok)) {
+			throw new Error("expected unregister(tok) on Symbol.iterator to return true");
+		}
+		if (fr.unregister(tok)) {
+			throw new Error("expected second unregister(tok) to return false");
+		}
+
+		// Native callback calling RunString during Promise job drain must not break KeepDuringJob
+		var wr;
+		(function() {
+			let obj = { ok: true };
+			wr = new WeakRef(obj);
+		})();
+		var nestedDone = false;
+		Promise.resolve().then(runNested).then(() => {
+			if (!wr.deref() || !wr.deref().ok) {
+				throw new Error("WeakRef target lost across re-entrant RunString");
+			}
+			nestedDone = true;
+		});
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vm.Get("nestedDone").ToBoolean() {
+		t.Fatal("expected nested promise chain to complete")
+	}
+}

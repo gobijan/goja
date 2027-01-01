@@ -92,19 +92,7 @@ var (
 		"source-phase-imports",
 		"import-defer",
 	}
-
-	// Path prefixes of tests that are run despite having a blacklisted feature.
-	featuresBlackListExceptions = map[string][]string{}
 )
-
-func isFeatureBlackListException(feature, name string) bool {
-	for _, prefix := range featuresBlackListExceptions[feature] {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
-	}
-	return false
-}
 
 func init() {
 	skip := func(prefixes ...string) {
@@ -421,9 +409,6 @@ func (ctx *tc39TestCtx) runTC39File(name string, t testing.TB) {
 	}
 	if meta.Es5id == "" {
 		for _, feature := range meta.Features {
-			if isFeatureBlackListException(feature, name) {
-				continue
-			}
 			for _, bl := range featuresBlackList {
 				if feature == bl {
 					t.Skip("Blacklisted feature")

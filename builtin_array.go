@@ -1786,15 +1786,15 @@ func (r *Runtime) array_fromAsync(call FunctionCall) Value {
 		var arr *Object
 		var iter *iteratorRecord
 		ex := r.vm.try(func() {
-			if ctor != nil {
-				arr = ctor([]Value{}, nil)
-			} else {
-				arr = r.newArrayValues(nil)
-			}
 			if usingAsyncIterator != nil {
 				iter = r.getIterator(items, usingAsyncIterator)
 			} else {
 				iter = r.createAsyncFromSyncIterator(r.getIterator(items, usingSyncIterator))
+			}
+			if ctor != nil {
+				arr = ctor([]Value{}, nil)
+			} else {
+				arr = r.newArrayValues(nil)
 			}
 		})
 		if ex != nil {

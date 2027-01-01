@@ -94,6 +94,7 @@ type compiler struct {
 
 	stringCache map[unistring.String]Value
 	dummyMode   bool
+	inModule    bool
 }
 
 type binding struct {

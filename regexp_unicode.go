@@ -361,12 +361,18 @@ func isRegExpIdStart(r rune) bool {
 	if r == '$' || r == '_' {
 		return true
 	}
+	if unicode.Is(unicode.Pattern_Syntax, r) || unicode.Is(unicode.Pattern_White_Space, r) {
+		return false
+	}
 	return unicode.Is(unicode.Other_ID_Start, r) || unicode.IsLetter(r) || unicode.Is(unicode.Nl, r)
 }
 
 func isRegExpIdPart(r rune) bool {
 	if r == '$' || r == '_' || r == 0x200C || r == 0x200D {
 		return true
+	}
+	if unicode.Is(unicode.Pattern_Syntax, r) || unicode.Is(unicode.Pattern_White_Space, r) {
+		return false
 	}
 	return isRegExpIdStart(r) || unicode.Is(unicode.Other_ID_Continue, r) ||
 		unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) ||

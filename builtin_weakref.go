@@ -7,7 +7,10 @@ import (
 )
 
 // FinalizationErrorHandler is called when a FinalizationRegistry cleanup callback
-// throws an uncaught ECMAScript exception.
+// throws an uncaught ECMAScript exception. If no handler is configured, uncaught
+// exceptions from cleanup callbacks are discarded.
+// Note: FinalizationRegistry cleanup callbacks are drained synchronously when
+// top-level execution leaves the Runtime.
 type FinalizationErrorHandler func(err *Exception)
 
 // SetFinalizationErrorHandler registers a handler for uncaught exceptions thrown
@@ -132,22 +135,44 @@ func (r *Runtime) getWeakRef() *Object {
 
 // FinalizationRegistry (ECMA-262 §26.2)
 
+type finRegCleanupArg struct {
+	state weak.Pointer[finalizationRegistryState]
+	id    uint64
+}
+
+func finRegOnCollect(arg finRegCleanupArg) {
+	s := arg.state.Value()
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	// Keep the cell in s.cells until drain so unregister() remains effective
+	// between GC collection and callback invocation (ECMA-262 §26.2.3.3).
+	if c, exists := s.cells[arg.id]; exists && !c.collected {
+		c.collected = true
+		s.pendingIDs = append(s.pendingIDs, arg.id)
+	}
+	s.mu.Unlock()
+}
+
 type finRegCell struct {
 	heldValue  Value
 	tokenObj   weak.Pointer[Object]
 	tokenSym   weak.Pointer[Symbol]
 	hasToken   bool
 	tokenIsSym bool
+	hasCleanup bool
+	collected  bool
 	cleanup    runtime.Cleanup
 }
 
 type finalizationRegistryState struct {
-	mu          sync.Mutex
-	nextID      uint64
-	cells       map[uint64]*finRegCell
-	objTokens   map[weak.Pointer[Object]]map[uint64]struct{}
-	symTokens   map[weak.Pointer[Symbol]]map[uint64]struct{}
-	pendingHeld []Value
+	mu         sync.Mutex
+	nextID     uint64
+	cells      map[uint64]*finRegCell
+	objTokens  map[weak.Pointer[Object]]map[uint64]struct{}
+	symTokens  map[weak.Pointer[Symbol]]map[uint64]struct{}
+	pendingIDs []uint64
 }
 
 func (s *finalizationRegistryState) removeTokenIndexLocked(id uint64, c *finRegCell) {
@@ -270,29 +295,18 @@ func (r *Runtime) finalizationRegistryProto_register(call FunctionCall) Value {
 		}
 	}
 
-	type cleanupArg struct {
-		state weak.Pointer[finalizationRegistryState]
-		id    uint64
-	}
-	onCollect := func(arg cleanupArg) {
-		s := arg.state.Value()
-		if s == nil {
-			return
-		}
-		s.mu.Lock()
-		if c, exists := s.cells[arg.id]; exists {
-			delete(s.cells, arg.id)
-			s.removeTokenIndexLocked(arg.id, c)
-			s.pendingHeld = append(s.pendingHeld, c.heldValue)
-		}
-		s.mu.Unlock()
-	}
-	arg := cleanupArg{state: weak.Make(st), id: id}
+	arg := finRegCleanupArg{state: weak.Make(st), id: id}
 	switch t := target.(type) {
 	case *Object:
-		cell.cleanup = runtime.AddCleanup(t, onCollect, arg)
+		cell.cleanup = runtime.AddCleanup(t, finRegOnCollect, arg)
+		cell.hasCleanup = true
 	case *Symbol:
-		cell.cleanup = runtime.AddCleanup(t, onCollect, arg)
+		// Well-known symbols are package-level singletons that live for the process
+		// lifetime; skip AddCleanup so we don't leak global runtime specials.
+		if !isWellKnownSymbol(t) {
+			cell.cleanup = runtime.AddCleanup(t, finRegOnCollect, arg)
+			cell.hasCleanup = true
+		}
 	}
 	st.cells[id] = cell
 	st.mu.Unlock()
@@ -320,7 +334,9 @@ func (r *Runtime) finalizationRegistryProto_unregister(call FunctionCall) Value 
 		if set, ok := st.objTokens[wp]; ok {
 			for id := range set {
 				if cell, exists := st.cells[id]; exists {
-					cell.cleanup.Stop()
+					if cell.hasCleanup {
+						cell.cleanup.Stop()
+					}
 					delete(st.cells, id)
 					removed = true
 				}
@@ -332,7 +348,9 @@ func (r *Runtime) finalizationRegistryProto_unregister(call FunctionCall) Value 
 		if set, ok := st.symTokens[wp]; ok {
 			for id := range set {
 				if cell, exists := st.cells[id]; exists {
-					cell.cleanup.Stop()
+					if cell.hasCleanup {
+						cell.cleanup.Stop()
+					}
 					delete(st.cells, id)
 					removed = true
 				}
@@ -366,18 +384,28 @@ func (r *Runtime) drainFinalizationRegistries() bool {
 		st := fr.state
 		for {
 			st.mu.Lock()
-			if len(st.pendingHeld) == 0 {
-				st.mu.Unlock()
-				break
-			}
-			held := st.pendingHeld[0]
-			st.pendingHeld[0] = nil
-			st.pendingHeld = st.pendingHeld[1:]
-			if len(st.pendingHeld) == 0 {
-				st.pendingHeld = nil
+			var held Value
+			found := false
+			for len(st.pendingIDs) > 0 {
+				id := st.pendingIDs[0]
+				st.pendingIDs = st.pendingIDs[1:]
+				if len(st.pendingIDs) == 0 {
+					st.pendingIDs = nil
+				}
+				if c, exists := st.cells[id]; exists {
+					delete(st.cells, id)
+					st.removeTokenIndexLocked(id, c)
+					held = c.heldValue
+					found = true
+					break
+				}
 			}
 			st.mu.Unlock()
+			if !found {
+				break
+			}
 
+			r.vm.checkInterrupt()
 			ran = true
 			if ex := r.vm.try(func() {
 				fr.callback(FunctionCall{This: _undefined, Arguments: []Value{held}})

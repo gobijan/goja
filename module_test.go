@@ -793,3 +793,172 @@ func TestES6ModuleJSONAttributeRejectsJSModule(t *testing.T) {
 		t.Fatalf("expected TypeError when non-JSON module returned for type:\"json\", got: %v", err)
 	}
 }
+
+func TestES6ModuleInterruptViaRunStringResetsAsyncModule(t *testing.T) {
+	vm := New()
+	shouldInterrupt := true
+	vm.Set("maybeInterrupt", func() {
+		if shouldInterrupt {
+			shouldInterrupt = false
+			vm.Interrupt("stop-dynamic-tla")
+		}
+	})
+
+	tlaMod, err := CompileModule("tla.js", `
+		await Promise.resolve();
+		maybeInterrupt();
+		export const value = 99;
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm.SetModuleResolver(func(ref, spec string) (*ModuleProgram, error) {
+		if spec == "./tla.js" {
+			return tlaMod, nil
+		}
+		return nil, fmt.Errorf("not found: %s", spec)
+	})
+
+	// Interrupt during dynamic import() triggered from RunString (outside RunModule).
+	_, err = vm.RunString(`import("./tla.js");`)
+	if _, ok := err.(*InterruptedError); !ok {
+		t.Fatalf("expected *InterruptedError, got %T: %v", err, err)
+	}
+
+	// Subsequent RunModule must recover and succeed cleanly rather than staying wedged.
+	ns, err := vm.RunModule(tlaMod)
+	if err != nil {
+		t.Fatalf("expected retry to succeed after interrupt, got %v", err)
+	}
+	if got := ns.Get("value").ToInteger(); got != 99 {
+		t.Fatalf("expected value=99, got %d", got)
+	}
+}
+
+func TestES6ModuleInterruptPreservesUnrelatedPendingModule(t *testing.T) {
+	vm := New()
+	extPromise, resolveExt, _ := vm.NewPromise()
+	vm.Set("extPromise", extPromise)
+	vm.Set("interruptNow", func() {
+		vm.Interrupt("unrelated-timeout")
+	})
+
+	modX, err := CompileModule("x.js", `
+		const v = await extPromise;
+		export const result = v * 2;
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modY, err := CompileModule("y.js", `
+		interruptNow();
+		export const y = 1;
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pX, err := vm.RunModuleAsync(modX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pX.State() != PromiseStatePending {
+		t.Fatalf("expected modX pending, got %v", pX.State())
+	}
+
+	// Interrupt unrelated module Y.
+	if _, err := vm.RunModule(modY); err == nil {
+		t.Fatal("expected interrupt error from modY")
+	}
+
+	// Resolving extPromise must still settle modX cleanly!
+	if err := resolveExt(21); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vm.RunString(`void 0`); err != nil {
+		t.Fatal(err)
+	}
+	if pX.State() != PromiseStateFulfilled {
+		t.Fatalf("expected modX to fulfill after unrelated interrupt, got state=%v", pX.State())
+	}
+	if got := pX.Result().ToObject(vm).Get("result").ToInteger(); got != 42 {
+		t.Fatalf("expected result=42, got %d", got)
+	}
+}
+
+func TestES6ModuleTLASyncThrowAndPendingRejectionTracking(t *testing.T) {
+	// W4: Synchronous throw before first await in TLA module must NOT falsely trigger
+	// PromiseRejectionTracker when handled via RunModule.
+	vm := New()
+	unhandled := 0
+	vm.SetPromiseRejectionTracker(func(p *Promise, op PromiseRejectionOperation) {
+		if op == PromiseRejectionReject {
+			unhandled++
+		}
+	})
+	_, err := vm.RunModuleString("sync-throw-tla.js", `
+		if (true) throw new Error("early-boom");
+		await Promise.resolve();
+	`)
+	if err == nil || !strings.Contains(err.Error(), "early-boom") {
+		t.Fatalf("expected early-boom, got %v", err)
+	}
+	if unhandled != 0 {
+		t.Fatalf("expected 0 false unhandled rejections, got %d", unhandled)
+	}
+
+	// W1: Late rejection after ErrModulePending must still notify PromiseRejectionTracker.
+	extPromise, _, rejectExt := vm.NewPromise()
+	vm.Set("extPromise", extPromise)
+	mod, err := CompileModule("late-reject.js", `await extPromise;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = vm.RunModule(mod)
+	if err != ErrModulePending {
+		t.Fatalf("expected ErrModulePending, got %v", err)
+	}
+	if err := rejectExt(vm.ToValue("late-fail")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vm.RunString(`void 0`); err != nil {
+		t.Fatal(err)
+	}
+	if unhandled != 1 {
+		t.Fatalf("expected 1 unhandled rejection for late TLA failure, got %d", unhandled)
+	}
+}
+
+func TestES6ModuleDynamicImportAttributeEnumerationOrderAndDedup(t *testing.T) {
+	mp, err := CompileModule("dedup.js", `
+		import { a } from "./dep.js";
+		import { b } from "./dep.js";
+		export const sum = a + b;
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reqs := mp.RequestedModules(); len(reqs) != 1 || reqs[0] != "./dep.js" {
+		t.Fatalf("expected deduplicated RequestedModules [./dep.js], got %v", reqs)
+	}
+
+	vm := New()
+	_, err = vm.RunString(`
+		var errName = "";
+		class CustomError extends Error {
+			constructor() { super("custom"); this.name = "CustomError"; }
+		}
+		import("./dep.js", {
+			with: {
+				a: 123,
+				get b() { throw new CustomError(); }
+			}
+		}).catch(e => { errName = e.name; });
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := vm.Get("errName").String(); got != "CustomError" {
+		t.Fatalf("expected CustomError from full enumeration before validation, got %q", got)
+	}
+}

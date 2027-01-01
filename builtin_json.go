@@ -441,10 +441,10 @@ func (r *Runtime) builtinJSON_reviveWalk(reviver func(FunctionCall) Value, holde
 	} else if matched && parseNode.source != "" {
 		createDataProperty(context, asciiString("source"), newStringValue(parseNode.source))
 	}
-	return reviver(FunctionCall{
+	return nilSafe(reviver(FunctionCall{
 		This:      holder,
 		Arguments: []Value{name, value, context},
-	})
+	}))
 }
 
 type _builtinJSON_stringifyContext struct {

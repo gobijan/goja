@@ -54,7 +54,11 @@ func allocByteSlice(size int) (b []byte) {
 	if size < 0 {
 		panic(rangeError(fmt.Sprintf("Invalid buffer size: %d", size)))
 	}
-	b = make([]byte, size)
+	capSize := size
+	if rem := capSize & 7; rem != 0 && capSize <= math.MaxInt-8 {
+		capSize += 8 - rem
+	}
+	b = make([]byte, size, capSize)
 	return
 }
 

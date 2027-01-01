@@ -1791,8 +1791,14 @@ func (o *arrayBufferObject) detach() {
 func (o *arrayBufferObject) resize(newByteLen int) {
 	oldLen := len(o.data)
 	if newByteLen <= oldLen {
-		clear(o.data[newByteLen:])
-		o.data = o.data[:newByteLen]
+		if cap(o.data) > 4096 && newByteLen <= cap(o.data)/4 {
+			newData := allocByteSlice(newByteLen)
+			copy(newData, o.data[:newByteLen])
+			o.data = newData
+		} else {
+			clear(o.data[newByteLen:])
+			o.data = o.data[:newByteLen]
+		}
 	} else if newByteLen <= cap(o.data) {
 		o.data = o.data[:newByteLen]
 		clear(o.data[oldLen:])

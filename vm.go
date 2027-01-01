@@ -36,7 +36,6 @@ type stash struct {
 	values    []Value
 	extraArgs []Value
 	names     map[unistring.String]uint32
-	indirect  []*indirectBinding
 	module    *moduleInstance
 	obj       *Object
 
@@ -694,8 +693,8 @@ func (s *stash) getByName(name unistring.String, strict bool) (v Value, exists b
 	}
 	if idx, exists := s.names[name]; exists {
 		slot := idx &^ maskTyp
-		if int(slot) < len(s.indirect) {
-			if ib := s.indirect[slot]; ib != nil {
+		if s.module != nil && int(slot) < len(s.module.indirect) {
+			if ib := s.module.indirect[slot]; ib != nil {
 				v := ib.stash.values[ib.idx]
 				if v == nil {
 					if ib.isVar {
@@ -731,8 +730,8 @@ func (s *stash) getRefByName(name unistring.String, strict bool) ref {
 	} else {
 		if idx, exists := s.names[name]; exists {
 			slot := idx &^ maskTyp
-			if int(slot) < len(s.indirect) {
-				if ib := s.indirect[slot]; ib != nil {
+			if s.module != nil && int(slot) < len(s.module.indirect) {
+				if ib := s.module.indirect[slot]; ib != nil {
 					return &indirectRef{
 						n:  name,
 						ib: ib,
@@ -909,6 +908,18 @@ func (vm *vm) Interrupt(v interface{}) {
 
 func (vm *vm) ClearInterrupt() {
 	atomic.StoreUint32(&vm.interrupted, 0)
+}
+
+func (vm *vm) checkInterrupt() {
+	if atomic.LoadUint32(&vm.interrupted) != 0 {
+		vm.interruptLock.Lock()
+		v := &InterruptedError{
+			iface: vm.interruptVal,
+		}
+		v.stack = vm.captureStack(nil, 0)
+		vm.interruptLock.Unlock()
+		panic(v)
+	}
 }
 
 func getFuncName(stack []Value, sb int) unistring.String {
@@ -3348,7 +3359,7 @@ func (g loadStashImport) exec(vm *vm) {
 		stash = stash.outer
 	}
 
-	ib := stash.indirect[idx]
+	ib := stash.module.indirect[idx]
 	v := ib.stash.values[ib.idx]
 	if v == nil {
 		if ib.isVar {
@@ -3485,8 +3496,8 @@ func (g *loadMixedLex) exec(vm *vm) {
 		vm.push(_undefined)
 	}
 	if stash != nil {
-		if int(idx) < len(stash.indirect) {
-			if ib := stash.indirect[idx]; ib != nil {
+		if stash.module != nil && int(idx) < len(stash.module.indirect) {
+			if ib := stash.module.indirect[idx]; ib != nil {
 				v := ib.stash.values[ib.idx]
 				if v == nil {
 					if ib.isVar {
@@ -3722,8 +3733,8 @@ func (r *resolveMixed) exec(vm *vm) {
 	}
 
 	if stash != nil {
-		if int(idx) < len(stash.indirect) {
-			if ib := stash.indirect[idx]; ib != nil {
+		if stash.module != nil && int(idx) < len(stash.module.indirect) {
+			if ib := stash.module.indirect[idx]; ib != nil {
 				ref = &indirectRef{n: r.name, ib: ib}
 				goto end
 			}

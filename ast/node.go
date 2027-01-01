@@ -970,3 +970,50 @@ func (self *YieldExpression) Idx1() file.Idx {
 func (self *ForDeclaration) Idx1() file.Idx    { return self.Target.Idx1() }
 func (self *ForIntoVar) Idx1() file.Idx        { return self.Binding.Idx1() }
 func (self *ForIntoExpression) Idx1() file.Idx { return self.Expression.Idx1() }
+
+func (self *ImportSpecifier) Idx0() file.Idx {
+	if self.ImportedIdx != 0 {
+		return self.ImportedIdx
+	}
+	if self.Local != nil {
+		return self.Local.Idx0()
+	}
+	return 0
+}
+
+func (self *ImportSpecifier) Idx1() file.Idx {
+	if self.Local != nil {
+		return self.Local.Idx1()
+	}
+	return self.ImportedIdx + file.Idx(len(self.Imported))
+}
+
+func (self *ImportAttribute) Idx0() file.Idx {
+	return self.KeyIdx
+}
+
+func (self *ImportAttribute) Idx1() file.Idx {
+	if self.Value != nil {
+		return self.Value.Idx1()
+	}
+	return self.KeyIdx + file.Idx(len(self.Key))
+}
+
+func (self *ExportSpecifier) Idx0() file.Idx {
+	return self.LocalIdx
+}
+
+func (self *ExportSpecifier) Idx1() file.Idx {
+	if self.ExportedIdx != 0 {
+		extra := file.Idx(len(self.Exported))
+		if self.ExportedIsStr {
+			extra += 2
+		}
+		return self.ExportedIdx + extra
+	}
+	extra := file.Idx(len(self.Local))
+	if self.LocalIsStr {
+		extra += 2
+	}
+	return self.LocalIdx + extra
+}

@@ -1537,6 +1537,16 @@ func TestResizableArrayBuffer(t *testing.T) {
 			return 8;
 		}
 	}));
+
+	// Unaligned odd-sized ArrayBuffer allocation must remain aligned for multi-byte views (-race checkptr)
+	const pad = new ArrayBuffer(1);
+	const oddRab = new ArrayBuffer(9, { maxByteLength: 16 });
+	const oddF64 = new Float64Array(oddRab);
+	oddF64[0] = 3.14;
+	assert.sameValue(oddF64[0], 3.14);
+	const transferredOdd = oddRab.transfer(9);
+	const transferredF64 = new Float64Array(transferredOdd);
+	assert.sameValue(transferredF64[0], 3.14);
 	`
 	testScriptWithTestLib(SCRIPT, _undefined, t)
 }

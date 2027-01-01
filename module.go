@@ -287,6 +287,7 @@ func CompileModuleAST(prg *js_ast.Program) (mp *ModuleProgram, err error) {
 
 func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 	c.p.src = in.File
+	c.inModule = true
 
 	// Outer global scope (strict) so unresolved names resolve to global env
 	c.newScope()
@@ -311,7 +312,12 @@ func (c *compiler) compileModule(in *js_ast.Program) *ModuleProgram {
 		mp.name = in.File.Name()
 	}
 
+	seenRequests := make(map[string]struct{})
 	addRequest := func(req moduleRequest) {
+		if _, exists := seenRequests[req.key]; exists {
+			return
+		}
+		seenRequests[req.key] = struct{}{}
 		mp.requestedModules = append(mp.requestedModules, req)
 	}
 
@@ -778,9 +784,12 @@ type moduleInstance struct {
 	asyncParentModules []*moduleInstance
 	pendingAsyncDeps   int
 	cycleRoot          *moduleInstance
+	asyncRunner        *asyncRunner
+	activeInTurn       bool
 
 	resolvedDeps map[string]*moduleInstance
 	env          *stash
+	indirect     []*indirectBinding
 	namespace    *Object
 	meta         *Object
 }
@@ -817,7 +826,8 @@ func (r *Runtime) SetImportMetaCustomizer(fn ImportMetaCustomizer) {
 }
 
 // DeleteModule removes a compiled ModuleProgram's instance state from this Runtime,
-// allowing long-lived runtimes to reclaim memory for modules that are no longer needed.
+// allowing long-lived runtimes to reclaim memory for modules that are no longer needed,
+// or to discard a module stuck awaiting an externally abandoned Promise.
 func (r *Runtime) DeleteModule(mp *ModuleProgram) {
 	if r.moduleInstances != nil {
 		delete(r.moduleInstances, mp)
@@ -826,7 +836,8 @@ func (r *Runtime) DeleteModule(mp *ModuleProgram) {
 
 // RunModuleString parses, compiles, links, and evaluates an ECMAScript module,
 // returning its Module Namespace exotic object.
-// The ephemeral entry ModuleProgram is not retained in the Runtime after execution.
+// The ephemeral entry ModuleProgram is removed from the Runtime cache upon return;
+// imported dependency instances remain cached until removed with DeleteModule.
 func (r *Runtime) RunModuleString(name, src string) (*Object, error) {
 	mp, err := CompileModule(name, src, r.parserOptions...)
 	if err != nil {
@@ -836,16 +847,79 @@ func (r *Runtime) RunModuleString(name, src string) (*Object, error) {
 	return r.RunModule(mp)
 }
 
+func (r *Runtime) trackInFlightAsyncModule(m *moduleInstance) {
+	if r.inFlightAsyncModules == nil {
+		r.inFlightAsyncModules = make(map[*moduleInstance]struct{})
+	}
+	r.inFlightAsyncModules[m] = struct{}{}
+}
+
+func (r *Runtime) untrackInFlightAsyncModule(m *moduleInstance) {
+	if r.inFlightAsyncModules != nil {
+		delete(r.inFlightAsyncModules, m)
+	}
+}
+
+func (r *Runtime) clearActiveAsyncModules() {
+	for mod := range r.inFlightAsyncModules {
+		mod.activeInTurn = false
+	}
+}
+
 func (r *Runtime) resetAbortedAsyncModules() {
-	for _, mod := range r.moduleInstances {
-		if mod.status == moduleEvaluating || mod.status == moduleEvaluatingAsync {
-			mod.status = moduleLinked
-			mod.asyncEvaluation = false
-			mod.topLevelCapability = nil
-			mod.asyncParentModules = nil
-			mod.pendingAsyncDeps = 0
-			mod.cycleRoot = nil
+	if len(r.inFlightAsyncModules) == 0 && len(r.moduleInstances) == 0 {
+		return
+	}
+	// Collect modules whose evaluation was interrupted in this turn, or whose awaited
+	// promise had already settled (meaning its resume job was discarded with jobQueue).
+	// Unrelated healthy modules awaiting an external pending host Promise are preserved.
+	aborted := make(map[*moduleInstance]struct{})
+	var queue []*moduleInstance
+	markAborted := func(mod *moduleInstance) {
+		if _, exists := aborted[mod]; exists {
+			return
 		}
+		aborted[mod] = struct{}{}
+		queue = append(queue, mod)
+	}
+
+	for mod := range r.inFlightAsyncModules {
+		if mod.status == moduleEvaluating || mod.activeInTurn ||
+			(mod.asyncRunner != nil && mod.asyncRunner.awaitedPromise != nil && mod.asyncRunner.awaitedPromise.state != PromiseStatePending) {
+			markAborted(mod)
+		}
+	}
+	for _, mod := range r.moduleInstances {
+		if mod.status == moduleEvaluating {
+			markAborted(mod)
+		}
+	}
+
+	// Propagate abort upward to any async parents waiting on an aborted dependency.
+	for len(queue) > 0 {
+		mod := queue[0]
+		queue = queue[1:]
+		for _, parent := range mod.asyncParentModules {
+			if parent.status == moduleEvaluating || parent.status == moduleEvaluatingAsync {
+				markAborted(parent)
+			}
+		}
+	}
+
+	for mod := range aborted {
+		if mod.asyncRunner != nil {
+			mod.asyncRunner.aborted = true
+			mod.asyncRunner.awaitedPromise = nil
+			mod.asyncRunner = nil
+		}
+		mod.status = moduleLinked
+		mod.asyncEvaluation = false
+		mod.activeInTurn = false
+		mod.topLevelCapability = nil
+		mod.asyncParentModules = nil
+		mod.pendingAsyncDeps = 0
+		mod.cycleRoot = nil
+		r.untrackInFlightAsyncModule(mod)
 	}
 }
 
@@ -861,7 +935,6 @@ func (r *Runtime) RunModule(mp *ModuleProgram) (ns *Object, err error) {
 				ns = nil
 				if len(r.vm.callStack) == 0 {
 					r.leaveAbrupt()
-					r.resetAbortedAsyncModules()
 				}
 			} else {
 				panic(x)
@@ -873,10 +946,13 @@ func (r *Runtime) RunModule(mp *ModuleProgram) (ns *Object, err error) {
 		return nil, err
 	}
 	evalPromise, err := r.evaluateModuleAsync(inst)
+	var prevHandled bool
 	if evalPromise != nil {
 		// Mark internal evaluation promise as handled so PromiseRejectionTracker
 		// does not double-report an error that RunModule returns directly.
-		evalPromise.self.(*Promise).handled = true
+		p := evalPromise.self.(*Promise)
+		prevHandled = p.handled
+		p.handled = true
 	}
 	if len(r.vm.callStack) == 0 && !isUncatchableException(err) {
 		if leaveErr := r.leaveSafe(); leaveErr != nil {
@@ -886,9 +962,6 @@ func (r *Runtime) RunModule(mp *ModuleProgram) (ns *Object, err error) {
 		}
 	}
 	if isUncatchableException(err) {
-		if len(r.vm.callStack) == 0 {
-			r.resetAbortedAsyncModules()
-		}
 		return nil, err
 	}
 	if err != nil {
@@ -900,6 +973,7 @@ func (r *Runtime) RunModule(mp *ModuleProgram) (ns *Object, err error) {
 		case PromiseStateRejected:
 			return nil, r.vm.exceptionFromValue(p.result)
 		case PromiseStatePending:
+			p.handled = prevHandled
 			return nil, ErrModulePending
 		}
 	}
@@ -939,9 +1013,10 @@ func (r *Runtime) wireNamespacePromise(inst *moduleInstance, evalPromise *Object
 	}
 }
 
-// RunModuleAsync links and evaluates a compiled ModuleProgram, returning the
-// evaluation Promise (which resolves to the Module Namespace exotic object or
-// rejects with any evaluation error).
+// RunModuleAsync links and evaluates a compiled ModuleProgram, returning a Promise
+// that resolves via standard Promise resolution with the Module Namespace exotic
+// object (note: per ECMAScript Promise semantics, a namespace exporting a callable
+// `then` is treated as a thenable) or rejects with any evaluation error.
 func (r *Runtime) RunModuleAsync(mp *ModuleProgram) (res *Promise, err error) {
 	defer func() {
 		if x := recover(); x != nil {
@@ -950,7 +1025,6 @@ func (r *Runtime) RunModuleAsync(mp *ModuleProgram) (res *Promise, err error) {
 				res = nil
 				if len(r.vm.callStack) == 0 {
 					r.leaveAbrupt()
-					r.resetAbortedAsyncModules()
 				}
 			} else {
 				panic(x)
@@ -965,9 +1039,6 @@ func (r *Runtime) RunModuleAsync(mp *ModuleProgram) (res *Promise, err error) {
 	evalPromise, evalErr := r.evaluateModuleAsync(inst)
 	if evalErr != nil {
 		if isUncatchableException(evalErr) {
-			if len(r.vm.callStack) == 0 {
-				r.resetAbortedAsyncModules()
-			}
 			return nil, evalErr
 		}
 		cap.reject(r.errorToValue(evalErr))
@@ -976,7 +1047,6 @@ func (r *Runtime) RunModuleAsync(mp *ModuleProgram) (res *Promise, err error) {
 	}
 	if len(r.vm.callStack) == 0 {
 		if leaveErr := r.leaveSafe(); leaveErr != nil {
-			r.resetAbortedAsyncModules()
 			return nil, leaveErr
 		}
 	}
@@ -1000,6 +1070,8 @@ func (r *Runtime) leaveSafe() (err error) {
 
 // GetModuleNamespace returns the Module Namespace exotic object for a module,
 // linking the module first if it has not yet been linked.
+// Note: reading or calling Export() on an unevaluated module's namespace triggers
+// ReferenceError (TDZ) for uninitialized lexical exports.
 func (r *Runtime) GetModuleNamespace(mp *ModuleProgram) (*Object, error) {
 	inst := r.getModuleInstance(mp)
 	if inst.status == moduleUnlinked {
@@ -1011,6 +1083,9 @@ func (r *Runtime) GetModuleNamespace(mp *ModuleProgram) (*Object, error) {
 }
 
 func (r *Runtime) getModuleInstance(mp *ModuleProgram) *moduleInstance {
+	if mp == nil {
+		panic("goja: ModuleProgram is nil")
+	}
 	if r.moduleInstances == nil {
 		r.moduleInstances = make(map[*ModuleProgram]*moduleInstance)
 	}
@@ -1037,7 +1112,11 @@ func (r *Runtime) resolveModuleByName(referrerName string, req moduleRequest, is
 				attrsCopy[k] = v
 			}
 		}
-		mp, err = r.moduleResolverWithAttributes(referrerName, req.specifier, attrsCopy)
+		if ex := r.vm.try(func() {
+			mp, err = r.moduleResolverWithAttributes(referrerName, req.specifier, attrsCopy)
+		}); ex != nil {
+			return nil, ex
+		}
 	} else if r.moduleResolver != nil {
 		if len(req.attributes) > 0 {
 			if isDynamic {
@@ -1045,7 +1124,11 @@ func (r *Runtime) resolveModuleByName(referrerName string, req moduleRequest, is
 			}
 			return nil, &Exception{val: r.newSyntaxError("Import attributes are not supported by the configured module resolver")}
 		}
-		mp, err = r.moduleResolver(referrerName, req.specifier)
+		if ex := r.vm.try(func() {
+			mp, err = r.moduleResolver(referrerName, req.specifier)
+		}); ex != nil {
+			return nil, ex
+		}
 	} else {
 		return nil, &Exception{val: r.newSyntaxError(fmt.Sprintf("No module resolver configured to resolve '%s'", req.specifier))}
 	}
@@ -1229,8 +1312,8 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 					},
 				})
 			}
-			if env.indirect == nil {
-				env.indirect = make([]*indirectBinding, len(env.values))
+			if m.indirect == nil {
+				m.indirect = make([]*indirectBinding, len(env.values))
 			}
 			if res.bindingName == "*namespace*" {
 				ns, err := r.getModuleNamespace(res.module)
@@ -1238,11 +1321,11 @@ func (r *Runtime) initializeModuleEnvironment(m *moduleInstance) error {
 					return err
 				}
 				nsStash := &stash{values: []Value{ns}}
-				env.indirect[localSlot] = &indirectBinding{stash: nsStash, idx: 0}
+				m.indirect[localSlot] = &indirectBinding{stash: nsStash, idx: 0}
 			} else {
 				res.module.ensureEnvAllocated()
 				targetSlot := res.module.prg.localSlotMap[res.bindingName]
-				env.indirect[localSlot] = &indirectBinding{
+				m.indirect[localSlot] = &indirectBinding{
 					stash: res.module.env,
 					idx:   targetSlot,
 					isVar: res.module.prg.localIsVar[res.bindingName],
@@ -1436,10 +1519,12 @@ func (r *Runtime) evaluateModuleAsync(m *moduleInstance) (evalPromise *Object, r
 	succeeded := false
 	defer func() {
 		if !succeeded {
-			recordErr := retErr != nil && !isUncatchableException(retErr)
+			_, recordErr := retErr.(*Exception)
 			for _, mod := range stack {
 				if mod.status == moduleEvaluating {
 					mod.asyncEvaluation = false
+					mod.activeInTurn = false
+					r.untrackInFlightAsyncModule(mod)
 					if recordErr {
 						mod.status = moduleEvaluated
 						mod.evalError = retErr
@@ -1450,6 +1535,8 @@ func (r *Runtime) evaluateModuleAsync(m *moduleInstance) (evalPromise *Object, r
 			}
 			if m.status == moduleEvaluating {
 				m.asyncEvaluation = false
+				m.activeInTurn = false
+				r.untrackInFlightAsyncModule(m)
 				if recordErr {
 					m.status = moduleEvaluated
 					m.evalError = retErr
@@ -1543,8 +1630,11 @@ func (r *Runtime) innerModuleEvaluation(m *moduleInstance, stack *[]*moduleInsta
 			*stack = (*stack)[:n]
 			if !required.asyncEvaluation {
 				required.status = moduleEvaluated
+				r.untrackInFlightAsyncModule(required)
 			} else {
 				required.status = moduleEvaluatingAsync
+				required.activeInTurn = true
+				r.trackInFlightAsyncModule(required)
 			}
 			required.cycleRoot = m
 			if required == m {
@@ -1575,9 +1665,8 @@ func (r *Runtime) executeSyncModule(m *moduleInstance) error {
 
 // executeAsyncModule implements ECMA-262 §16.2.1.5.3.2 ExecuteAsyncModule(module)
 func (r *Runtime) executeAsyncModule(m *moduleInstance) {
-	ar := &asyncRunner{}
-	p := ar.startModule(r, m)
-	p.self.(*Promise).addReactions(
+	cap := r.newPromiseCapability(r.getPromise())
+	cap.promise.self.(*Promise).addReactions(
 		&promiseReaction{
 			typ: promiseReactionFulfill,
 			handler: &jobCallback{callback: func(FunctionCall) Value {
@@ -1593,12 +1682,20 @@ func (r *Runtime) executeAsyncModule(m *moduleInstance) {
 			}},
 		},
 	)
+	ar := &asyncRunner{}
+	m.asyncRunner = ar
+	m.activeInTurn = true
+	r.trackInFlightAsyncModule(m)
+	ar.startModule(r, m, cap)
 }
 
 // gatherAvailableAncestors implements ECMA-262 §16.2.1.5.3.3 GatherAvailableAncestors(module, execList)
 func gatherAvailableAncestors(m *moduleInstance, execList *[]*moduleInstance, inList map[*moduleInstance]struct{}) {
 	for _, parent := range m.asyncParentModules {
 		if _, exists := inList[parent]; exists {
+			continue
+		}
+		if parent.status != moduleEvaluatingAsync {
 			continue
 		}
 		if parent.cycleRoot != nil && parent.cycleRoot.evalError != nil {
@@ -1624,7 +1721,10 @@ func (r *Runtime) asyncModuleExecutionFulfilled(m *moduleInstance) {
 		return
 	}
 	m.asyncEvaluation = false
+	m.activeInTurn = false
+	m.asyncRunner = nil
 	m.status = moduleEvaluated
+	r.untrackInFlightAsyncModule(m)
 	if m.topLevelCapability != nil {
 		m.topLevelCapability.resolve(_undefined)
 	}
@@ -1652,7 +1752,9 @@ func (r *Runtime) asyncModuleExecutionFulfilled(m *moduleInstance) {
 				r.asyncModuleExecutionRejected(anc, err)
 			} else {
 				anc.asyncEvaluation = false
+				anc.activeInTurn = false
 				anc.status = moduleEvaluated
+				r.untrackInFlightAsyncModule(anc)
 				if anc.topLevelCapability != nil {
 					anc.topLevelCapability.resolve(_undefined)
 				}
@@ -1669,11 +1771,17 @@ func (r *Runtime) asyncModuleExecutionRejected(m *moduleInstance, err error) {
 	m.evalError = err
 	m.status = moduleEvaluated
 	m.asyncEvaluation = false
+	m.activeInTurn = false
+	m.asyncRunner = nil
+	r.untrackInFlightAsyncModule(m)
 
 	if m.topLevelCapability != nil {
 		m.topLevelCapability.reject(r.errorToValue(err))
 	}
 	for _, parent := range m.asyncParentModules {
+		if parent.status != moduleEvaluatingAsync {
+			continue
+		}
 		r.asyncModuleExecutionRejected(parent, err)
 	}
 }
@@ -1698,7 +1806,12 @@ func (r *Runtime) evalDynamicImport(referrerMod *moduleInstance, referrerName st
 				if !ok {
 					panic(r.NewTypeError("The 'with' option of import() must be an object"))
 				}
+				type rawAttr struct {
+					key string
+					val Value
+				}
 				keys := withObj.self.stringKeys(true, nil)
+				rawAttrs := make([]rawAttr, 0, len(keys))
 				for _, kv := range keys {
 					k := kv.string()
 					prop := withObj.self.getOwnPropStr(k)
@@ -1712,15 +1825,20 @@ func (r *Runtime) evalDynamicImport(referrerMod *moduleInstance, referrerName st
 					if !enumerable {
 						continue
 					}
-					val := withObj.self.getStr(k, withObj)
-					sVal, ok := val.(String)
+					rawAttrs = append(rawAttrs, rawAttr{
+						key: k.String(),
+						val: withObj.self.getStr(k, withObj),
+					})
+				}
+				for _, entry := range rawAttrs {
+					sVal, ok := entry.val.(String)
 					if !ok {
 						panic(r.NewTypeError("Import attribute value must be a string"))
 					}
 					if attrs == nil {
-						attrs = make(map[string]string)
+						attrs = make(map[string]string, len(rawAttrs))
 					}
-					attrs[k.String()] = sVal.String()
+					attrs[entry.key] = sVal.String()
 				}
 			}
 		}
@@ -1730,8 +1848,21 @@ func (r *Runtime) evalDynamicImport(referrerMod *moduleInstance, referrerName st
 		return cap.promise
 	}
 
+	var asyncCtx interface{}
+	hasAsyncCtx := false
+	if tracker := r.asyncContextTracker; tracker != nil {
+		asyncCtx = tracker.Grab()
+		hasAsyncCtx = true
+	}
+
 	req := makeModuleRequest(spec, attrs)
 	r.enqueuePromiseJob(func() {
+		if hasAsyncCtx {
+			if tracker := r.asyncContextTracker; tracker != nil {
+				tracker.Resumed(asyncCtx)
+				defer tracker.Exited()
+			}
+		}
 		var inst *moduleInstance
 		var evalPromise *Object
 		var err error

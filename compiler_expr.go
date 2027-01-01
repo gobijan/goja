@@ -2412,6 +2412,9 @@ func (e *compiledNewTarget) emitGetter(putOnStack bool) {
 }
 
 func (e *compiledImportMeta) emitGetter(putOnStack bool) {
+	if !e.c.inModule {
+		e.c.throwSyntaxError(e.offset, "Cannot use 'import.meta' outside a module")
+	}
 	if putOnStack {
 		e.addSrcMap()
 		e.c.emit(loadImportMeta)

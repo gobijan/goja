@@ -219,6 +219,7 @@ type Runtime struct {
 	jobQueue       []func()
 	keptAlive      []Value
 	keptAliveEpoch uint64
+	inLeave        bool
 
 	finalizationRegistries   []weak.Pointer[finalizationRegistryObject]
 	finalizationErrorHandler FinalizationErrorHandler
@@ -230,6 +231,7 @@ type Runtime struct {
 	moduleResolverWithAttributes ModuleResolverWithAttributes
 	importMetaCustomizer         ImportMetaCustomizer
 	moduleInstances              map[*ModuleProgram]*moduleInstance
+	inFlightAsyncModules         map[*moduleInstance]struct{}
 	nextAsyncEvalOrder           int
 
 	// Stack for tracking objects currently being converted to string
@@ -3327,6 +3329,7 @@ func (r *Runtime) runJobs() {
 	for len(r.jobQueue) > 0 {
 		jobs, r.jobQueue = r.jobQueue, jobs[:0]
 		for _, job := range jobs {
+			r.vm.checkInterrupt()
 			job()
 		}
 	}
@@ -3334,21 +3337,33 @@ func (r *Runtime) runJobs() {
 
 // called when the top level function returns normally (i.e. control is passed outside the Runtime).
 func (r *Runtime) leave() {
-	r.runJobs()
-	if r.drainFinalizationRegistries() {
+	if r.inLeave {
+		return
+	}
+	r.inLeave = true
+	defer func() {
+		r.inLeave = false
+	}()
+	for {
 		r.runJobs()
+		if !r.drainFinalizationRegistries() {
+			break
+		}
 	}
 	r.jobQueue = nil
 	r.keptAlive = nil
 	r.keptAliveEpoch++
+	r.clearActiveAsyncModules()
 	r.vm.stack = nil
 }
 
 // called when the top level function returns (i.e. control is passed outside the Runtime) but it was due to an interrupt
 func (r *Runtime) leaveAbrupt() {
+	r.inLeave = false
 	r.jobQueue = nil
 	r.keptAlive = nil
 	r.keptAliveEpoch++
+	r.resetAbortedAsyncModules()
 	r.ClearInterrupt()
 }
 

@@ -899,14 +899,24 @@ func (f *asyncFuncObject) vmCall(vm *vm, n int) {
 }
 
 type asyncRunner struct {
-	gen        generator
-	promiseCap *promiseCapability
-	r          *Runtime
-	f          *Object
-	vmCall     func(*vm, int)
+	gen            generator
+	promiseCap     *promiseCapability
+	r              *Runtime
+	f              *Object
+	vmCall         func(*vm, int)
+	module         *moduleInstance
+	awaitedPromise *Promise
+	aborted        bool
 }
 
 func (ar *asyncRunner) onFulfilled(call FunctionCall) Value {
+	if ar.aborted {
+		return _undefined
+	}
+	ar.awaitedPromise = nil
+	if ar.module != nil {
+		ar.module.activeInTurn = true
+	}
 	ar.gen.vm.curAsyncRunner = ar
 	defer func() {
 		ar.gen.vm.curAsyncRunner = nil
@@ -918,6 +928,13 @@ func (ar *asyncRunner) onFulfilled(call FunctionCall) Value {
 }
 
 func (ar *asyncRunner) onRejected(call FunctionCall) Value {
+	if ar.aborted {
+		return _undefined
+	}
+	ar.awaitedPromise = nil
+	if ar.module != nil {
+		ar.module.activeInTurn = true
+	}
 	ar.gen.vm.curAsyncRunner = ar
 	defer func() {
 		ar.gen.vm.curAsyncRunner = nil
@@ -932,6 +949,7 @@ func (ar *asyncRunner) step(res Value, done bool, ex *Exception) *Exception {
 	r := ar.r
 	for {
 		if done || ex != nil {
+			ar.awaitedPromise = nil
 			if ex == nil {
 				ar.promiseCap.resolve(res)
 			} else {
@@ -954,7 +972,9 @@ func (ar *asyncRunner) step(res Value, done bool, ex *Exception) *Exception {
 			done = resType == resultNormal
 			continue
 		}
-		promise.self.(*Promise).addReactions(&promiseReaction{
+		p := promise.self.(*Promise)
+		ar.awaitedPromise = p
+		p.addReactions(&promiseReaction{
 			typ:         promiseReactionFulfill,
 			handler:     &jobCallback{callback: ar.onFulfilled},
 			asyncRunner: ar,
@@ -985,10 +1005,11 @@ func (ar *asyncRunner) start(nArgs int) {
 	}
 }
 
-func (ar *asyncRunner) startModule(r *Runtime, m *moduleInstance) *Object {
+func (ar *asyncRunner) startModule(r *Runtime, m *moduleInstance, cap *promiseCapability) {
 	ar.r = r
+	ar.module = m
 	ar.gen.vm = r.vm
-	ar.promiseCap = r.newPromiseCapability(r.getPromise())
+	ar.promiseCap = cap
 	sp := r.vm.sp
 	ctx := ar.gen.enter()
 	defer ar.gen.leaveNext(ctx)
@@ -1013,7 +1034,6 @@ func (ar *asyncRunner) startModule(r *Runtime, m *moduleInstance) *Object {
 	if ex != nil {
 		r.vm.sp = sp
 	}
-	return ar.promiseCap.promise
 }
 
 type generator struct {

@@ -2,6 +2,7 @@ package goja
 
 import (
 	"testing"
+	"time"
 )
 
 func TestAsyncGeneratorSuperPropertyAccess(t *testing.T) {
@@ -173,5 +174,49 @@ func TestArrayFromAsyncBasicAndMap(t *testing.T) {
 	}
 	if got := vm.Get("res2").String(); got != "a-b-c" {
 		t.Fatalf("expected a-b-c, got %q", got)
+	}
+}
+
+func TestArrayFromAsyncInterruptNativeMicrotaskLoopAndStepOrder(t *testing.T) {
+	// Carbon I2: GetIteratorFromMethod runs before constructing C
+	const orderScript = `
+	let ctorCalled = false;
+	function MyCtor() {
+		ctorCalled = true;
+		return [];
+	}
+	let caught = false;
+	Array.fromAsync.call(MyCtor, {
+		[Symbol.asyncIterator]() { throw new RangeError("iter-boom"); }
+	}).catch(e => {
+		caught = e instanceof RangeError;
+	});
+	`
+	vm := New()
+	if _, err := vm.RunString(orderScript); err != nil {
+		t.Fatal(err)
+	}
+	if vm.Get("ctorCalled").ToBoolean() {
+		t.Fatal("expected constructor not to be called when [Symbol.asyncIterator]() throws")
+	}
+	if !vm.Get("caught").ToBoolean() {
+		t.Fatal("expected RangeError rejection from [Symbol.asyncIterator]()")
+	}
+
+	// Opus W2: Interrupt stops purely native infinite microtask chains in runJobs()
+	vm2 := New()
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		vm2.Interrupt("stop-native-loop")
+	}()
+	_, err := vm2.RunString(`
+		Array.fromAsync({
+			[Symbol.asyncIterator]: () => ({
+				next: Promise.resolve.bind(Promise, { done: false })
+			})
+		});
+	`)
+	if _, ok := err.(*InterruptedError); !ok {
+		t.Fatalf("expected *InterruptedError, got %T: %v", err, err)
 	}
 }

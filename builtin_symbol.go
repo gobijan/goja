@@ -18,6 +18,26 @@ var (
 	SymUnscopables        = newSymbol(asciiString("Symbol.unscopables"))
 )
 
+func isWellKnownSymbol(s *Symbol) bool {
+	switch s {
+	case SymAsyncIterator,
+		SymHasInstance,
+		SymIsConcatSpreadable,
+		SymIterator,
+		SymMatch,
+		SymMatchAll,
+		SymReplace,
+		SymSearch,
+		SymSpecies,
+		SymSplit,
+		SymToPrimitive,
+		SymToStringTag,
+		SymUnscopables:
+		return true
+	}
+	return false
+}
+
 func (r *Runtime) builtin_symbol(call FunctionCall) Value {
 	var desc String
 	if arg := call.Argument(0); !IsUndefined(arg) {

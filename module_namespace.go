@@ -43,8 +43,8 @@ func (o *moduleNamespaceObject) readExport(name unistring.String) (Value, bool) 
 		panic(o.val.runtime.newReferenceError(name))
 	}
 	slot := res.module.prg.localSlotMap[res.bindingName]
-	if int(slot) < len(res.module.env.indirect) {
-		if ib := res.module.env.indirect[slot]; ib != nil {
+	if int(slot) < len(res.module.indirect) {
+		if ib := res.module.indirect[slot]; ib != nil {
 			v := ib.stash.values[ib.idx]
 			if v == nil {
 				if ib.isVar {

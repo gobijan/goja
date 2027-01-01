@@ -1439,6 +1439,20 @@ func TestRegexpMatchIndices(t *testing.T) {
 	// RegExp.prototype.toString preserves the /d flag in canonical order
 	assert.sameValue(String(/a/d), "/a/d");
 	assert.sameValue(String(/a/yusmigd), "/a/dgimsuy");
+
+	// Duplicate named capturing groups preserve the matched branch in groups & indices.groups
+	const dupRe = /(?<a>x)|(?<a>y)/ud;
+	const dm1 = dupRe.exec("x");
+	assert.sameValue(dm1.groups.a, "x");
+	assert.sameValue(dm1.indices.groups.a[0], 0);
+	assert.sameValue(dm1.indices.groups.a[1], 1);
+	const dm2 = dupRe.exec("y");
+	assert.sameValue(dm2.groups.a, "y");
+	assert.sameValue(dm2.indices.groups.a[0], 0);
+	assert.sameValue(dm2.indices.groups.a[1], 1);
+
+	// Pattern_Syntax characters like U+2E2F are invalid in RegExp group names under /u
+	assert.throws(SyntaxError, () => new RegExp("(?<\\u2e2f>a)", "u"));
 	`
 	testScriptWithTestLib(SCRIPT, _undefined, t)
 }
