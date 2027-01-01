@@ -1,11 +1,11 @@
 goja
 ====
 
-ECMAScript 6 (ES2015+) implementation in Go.
+ECMAScript (ES5.1 through ES2025+) implementation in Go.
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/dop251/goja.svg)](https://pkg.go.dev/github.com/dop251/goja)
 
-Goja is an implementation of ECMAScript 6 (ES2015) and later features in pure Go with emphasis on standard compliance and
+Goja is an implementation of ECMAScript (ES5.1 through ES2025+) in pure Go with emphasis on standard compliance and
 performance.
 
 This project was largely inspired by [otto](https://github.com/robertkrimen/otto).
@@ -15,21 +15,26 @@ The minimum required Go version is 1.26.
 Features
 --------
 
- * Full ECMAScript 5.1 support and ECMAScript 6 (ES2015) support (excluding Tail Call Optimization), including modern ES Modules (`import`/`export`, live bindings, cyclic dependencies, Module Namespace exotic objects, `import.meta`, dynamic `import()`, `import` attributes & JSON modules, and Top-Level `await`) and strict Unicode RegExp (`/u`) validation.
- * Passes nearly all [tc39 tests](https://github.com/tc39/test262) for ES5.1, ES6 (excluding Tail Call Optimization), and many ES2016+ features. See `.tc39_test262_checkout.sh` for the latest working commit id.
- * Capable of running Babel, Typescript compiler and modern ES6+ modules natively.
+ * Full ECMAScript 5.1, ES6 (ES2015), and broad ES2016–ES2025+ support (excluding Tail Call Optimization):
+   * **Modern ES Modules**: `import`/`export`, live bindings, cyclic dependencies, Module Namespace exotic objects, `import.meta`, Import Attributes & JSON modules (`with { type: "json" }`), Dynamic `import()`, and Top-Level `await`.
+   * **Async Iteration**: `async function*`, `AsyncGenerator`, `AsyncIteratorPrototype`, `for-await-of`, `yield*` delegation, and `Array.fromAsync`.
+   * **Modern Built-ins & RegExp**: `WeakRef` & `FinalizationRegistry`, Resizable `ArrayBuffer` (`resize`, `transfer`, `transferToFixedLength`, length-tracking `TypedArray` & `DataView`), strict Unicode RegExp (`/u`) validation, RegExp match indices (`/d`), and `JSON.parse()` reviver `context.source`.
+ * Passes the [tc39 test262](https://github.com/tc39/test262) suites for all enabled features (see `tc39_test.go` for excluded features such as Tail Call Optimization, `SharedArrayBuffer`/`Atomics`, `Temporal`, `ShadowRealm`, `decorators`, `regexp-v-flag`, and `explicit-resource-management`). See `.tc39_test262_checkout.sh` for the pinned test262 commit id.
+ * Capable of running Babel, TypeScript compiler, and modern ES modules natively.
  * Sourcemaps.
 
 Known incompatibilities and caveats
 -----------------------------------
 
 ### JSON
-`JSON.parse()` uses the standard Go library which operates in UTF-8. Therefore, it cannot correctly parse broken UTF-16
-surrogate pairs, for example:
+`JSON.parse()` decodes string values through the standard Go `encoding/json` decoder, which operates in UTF-8. Therefore, it cannot preserve lone UTF-16 surrogates, for example:
 
 ```javascript
 JSON.parse(`"\\uD800"`).charCodeAt(0).toString(16) // returns "fffd" instead of "d800"
 ```
+
+### WeakRef and FinalizationRegistry
+`WeakRef` and `FinalizationRegistry` are backed by Go's `weak.Pointer` and `runtime.AddCleanup`. Per ECMAScript `KeepDuringJob`, dereferenced targets are kept alive until top-level execution leaves the `Runtime`. Pending `FinalizationRegistry` cleanup callbacks are drained when top-level execution leaves the `Runtime`; uncaught exceptions from cleanup callbacks are discarded unless observed via `Runtime.SetFinalizationErrorHandler()`.
 
 FAQ
 ---
@@ -285,8 +290,8 @@ func TestInterrupt(t *testing.T) {
 }
 ```
 
-ES6 Modules
------------
+ES Modules
+----------
 
 ```go
 vm := goja.New()
@@ -314,6 +319,12 @@ if err != nil {
 fmt.Println(ns.Get("result").Export())
 // Output: 1
 ```
+
+Additional host APIs for modern modules:
+* `Runtime.RunModuleAsync(mp)` — links and evaluates a module (including Top-Level `await` graphs), returning a `*goja.Promise` that resolves to the Module Namespace exotic object. (`Runtime.RunModule(mp)` returns `goja.ErrModulePending` if a TLA module awaits an unresolved external Promise.)
+* `Runtime.SetModuleResolverWithAttributes(fn)` & `goja.CompileJSONModule(name, src)` — resolve import attributes such as `with { type: "json" }`.
+* `Runtime.SetImportMetaCustomizer(fn)` — populate `import.meta` properties (e.g. `url`).
+* `Runtime.DeleteModule(mp)` — evict a module instance from the runtime cache.
 
 NodeJS Compatibility
 --------------------
